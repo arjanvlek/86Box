@@ -20,7 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <DiskArbitration/DiskArbitration.h>
 #include <IOKit/IOCFPlugIn.h>
@@ -40,7 +39,7 @@
 #include <86box/cdrom_ioctl_toc.h>
 
 #define MAX_DRIVES      16
-#define UNMOUNT_TIMEOUT 10 /* Seconds */
+#define UNMOUNT_TIMEOUT 100 /* Steps of 100 ms */
 
 typedef struct host_drive_t {
     io_service_t     service;
@@ -49,11 +48,23 @@ typedef struct host_drive_t {
 } host_drive_t;
 
 typedef struct mac_drive_t {
+    char                      path[1024];
+    _Atomic uint64_t          entry_id; /* The drive of the last connection attempt, 0 = none. */
+
+    /* Empty while the drive is not connected. */
     IOCFPlugInInterface     **plugin;
     MMCDeviceInterface      **mmc;
     SCSITaskDeviceInterface **device;
     SCSITaskInterface       **task;
     int                       exclusive;
+
+    /* Notifications */
+    dispatch_queue_t          queue;
+    IONotificationPortRef     port;
+    io_iterator_t             arrived;
+    io_iterator_t             gone;
+    void                    (*callback)(void *arg, ioctl_host_event_t event);
+    void                     *arg;
 } mac_drive_t;
 
 /* Drive search */
@@ -340,10 +351,11 @@ find_media(const io_service_t drive)
 
 /*
  * Unmount all volumes of the disc. Return 0 if this is not possible. On success, *ret
- * is NULL if there was nothing to unmount. Otherwise the caller releases it.
+ * is NULL if there was nothing to unmount. Otherwise the caller releases it. The wait
+ * stops when cancelled(arg) is not 0, and the callback then does the cleanup.
  */
 static int
-unmount_disc(const io_service_t drive, unmount_t **ret)
+unmount_disc(const io_service_t drive, unmount_t **ret, int (*cancelled)(void *arg), void *arg)
 {
     const io_service_t media = find_media(drive);
 
@@ -377,9 +389,13 @@ unmount_disc(const io_service_t drive, unmount_t **ret)
     atomic_fetch_add(&um->refs, 1);
     DADiskUnmount(um->disk, kDADiskUnmountOptionWhole, unmount_callback, um);
 
-    if ((dispatch_semaphore_wait(um->done, dispatch_time(DISPATCH_TIME_NOW, UNMOUNT_TIMEOUT * NSEC_PER_SEC)) != 0) &&
-        (atomic_exchange(&um->state, UNMOUNT_ABANDONED) == UNMOUNT_WAITING)) {
-        pclog("CD-ROM: macOS did not unmount the disc in %i seconds\n", UNMOUNT_TIMEOUT);
+    int done = 0;
+
+    for (int i = 0; !done && (i < UNMOUNT_TIMEOUT) && !cancelled(arg); i++)
+        done = (dispatch_semaphore_wait(um->done, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0);
+
+    if (!done && (atomic_exchange(&um->state, UNMOUNT_ABANDONED) == UNMOUNT_WAITING)) {
+        pclog("CD-ROM: no result from the unmount of the disc\n");
         unmount_release(um);
         return 0;
     }
@@ -447,15 +463,9 @@ mac_now(UNUSED(void *priv))
     return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / NSEC_PER_MSEC;
 }
 
-static void
-mac_sleep(UNUSED(void *priv), const uint32_t ms)
-{
-    usleep(ms * 1000);
-}
-
 /* Also used after a partial failure, so each part is optional. */
 static void
-mac_close(void *priv)
+mac_disconnect(void *priv)
 {
     mac_drive_t *drive = (mac_drive_t *) priv;
 
@@ -471,7 +481,11 @@ mac_close(void *priv)
     if (drive->plugin != NULL)
         IODestroyPlugInInterface(drive->plugin);
 
-    free(drive);
+    drive->task      = NULL;
+    drive->device    = NULL;
+    drive->mmc       = NULL;
+    drive->plugin    = NULL;
+    drive->exclusive = 0;
 }
 
 static IOReturn
@@ -504,57 +518,185 @@ take_drive(const io_service_t service, mac_drive_t *drive)
     return (drive->task != NULL) ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
-static mac_drive_t *
-connect_drive(const char *path)
+static ioctl_connect_t
+mac_connect(void *priv, int (*cancelled)(void *arg), void *arg)
 {
-    const io_service_t service = find_drive(path);
+    mac_drive_t       *drive   = (mac_drive_t *) priv;
+    const io_service_t service = find_drive(drive->path);
+    uint64_t           id      = 0;
     unmount_t         *um      = NULL;
-    mac_drive_t       *drive   = NULL;
+    ioctl_connect_t    ret     = IOCTL_IN_USE;
 
     if (service == 0) {
-        pclog("CD-ROM: host drive \"%s\" is not connected\n", path);
-        return NULL;
+        pclog("CD-ROM: host drive \"%s\" is not connected\n", drive->path);
+        return IOCTL_ABSENT;
     }
 
-    if (unmount_disc(service, &um)) {
-        drive = (mac_drive_t *) calloc(1, sizeof(mac_drive_t));
+    IORegistryEntryGetRegistryEntryID(service, &id);
+    atomic_store(&drive->entry_id, id);
 
-        if (drive != NULL) {
-            const IOReturn result = take_drive(service, drive);
+    /* This succeeds if macOS did not mount a disc, for example after a new connection. */
+    IOReturn result = cancelled(arg) ? kIOReturnAborted : take_drive(service, drive);
 
-            if (result != kIOReturnSuccess) {
-                pclog("CD-ROM: no exclusive access to the host drive, error %08X\n", (unsigned) result);
-                mac_close(drive);
-                drive = NULL;
-            }
-        }
+    if (result != kIOReturnSuccess)
+        mac_disconnect(drive);
 
-        if (um != NULL) {
-            if (drive == NULL)
+    if (((result == kIOReturnBusy) || (result == kIOReturnExclusiveAccess)) && !cancelled(arg) &&
+        unmount_disc(service, &um, cancelled, arg)) {
+        result = cancelled(arg) ? kIOReturnAborted : take_drive(service, drive);
+
+        if (result != kIOReturnSuccess) {
+            mac_disconnect(drive);
+            if (um != NULL)
                 unmount_undo(um);
-            unmount_release(um);
         }
+        if (um != NULL)
+            unmount_release(um);
     }
 
     IOObjectRelease(service);
 
-    return drive;
+    if (result == kIOReturnSuccess)
+        ret = IOCTL_CONNECTED;
+    else {
+        pclog("CD-ROM: no access to the host drive, error %08X\n", (unsigned) result);
+        if ((result == kIOReturnNoDevice) || (result == kIOReturnNotAttached))
+            ret = IOCTL_ABSENT;
+        else if ((result != kIOReturnBusy) && (result != kIOReturnExclusiveAccess))
+            ret = IOCTL_CONNECT_ERROR;
+    }
+
+    return ret;
+}
+
+/*
+ * Notifications. All callbacks run on one serial queue. An iterator gives no more
+ * notifications until it is empty.
+ */
+static void
+arrived_callback(void *context, io_iterator_t it)
+{
+    mac_drive_t *drive = (mac_drive_t *) context;
+    io_service_t service;
+    int          found = 0;
+
+    while ((service = IOIteratorNext(it)) != 0) {
+        found = 1;
+        IOObjectRelease(service);
+    }
+
+    if (found)
+        drive->callback(drive->arg, IOCTL_DRIVE_ARRIVED);
+}
+
+static void
+gone_callback(void *context, io_iterator_t it)
+{
+    mac_drive_t *drive = (mac_drive_t *) context;
+    io_service_t service;
+    int          found = 0;
+
+    while ((service = IOIteratorNext(it)) != 0) {
+        uint64_t id = 0;
+
+        if ((IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS) &&
+            (id == atomic_load(&drive->entry_id)))
+            found = 1;
+        IOObjectRelease(service);
+    }
+
+    if (found)
+        drive->callback(drive->arg, IOCTL_DRIVE_GONE);
+}
+
+static void
+start_on_queue(void *context)
+{
+    mac_drive_t *drive = (mac_drive_t *) context;
+
+    drive->port = IONotificationPortCreate(MACH_PORT_NULL);
+    if (drive->port == NULL)
+        return;
+    IONotificationPortSetDispatchQueue(drive->port, drive->queue);
+
+    if (IOServiceAddMatchingNotification(drive->port, kIOTerminatedNotification,
+                                         IOServiceMatching(kIOCDBlockStorageDeviceClass),
+                                         gone_callback, drive, &drive->gone) == KERN_SUCCESS)
+        gone_callback(drive, drive->gone);
+    if (IOServiceAddMatchingNotification(drive->port, kIOMatchedNotification,
+                                         IOServiceMatching(kIOCDBlockStorageDeviceClass),
+                                         arrived_callback, drive, &drive->arrived) == KERN_SUCCESS)
+        arrived_callback(drive, drive->arrived);
+}
+
+static void
+stop_on_queue(void *context)
+{
+    mac_drive_t *drive = (mac_drive_t *) context;
+
+    if (drive->gone != 0)
+        IOObjectRelease(drive->gone);
+    if (drive->arrived != 0)
+        IOObjectRelease(drive->arrived);
+    if (drive->port != NULL)
+        IONotificationPortDestroy(drive->port);
+
+    drive->gone    = 0;
+    drive->arrived = 0;
+    drive->port    = NULL;
+}
+
+static void
+mac_start(void *priv, void (*callback)(void *arg, ioctl_host_event_t event), void *arg)
+{
+    mac_drive_t *drive = (mac_drive_t *) priv;
+
+    drive->callback = callback;
+    drive->arg      = arg;
+    drive->queue    = dispatch_queue_create("net.86box.cdrom.notify", DISPATCH_QUEUE_SERIAL);
+    if (drive->queue != NULL)
+        dispatch_sync_f(drive->queue, drive, start_on_queue);
+}
+
+static void
+mac_stop(void *priv)
+{
+    mac_drive_t *drive = (mac_drive_t *) priv;
+
+    if (drive->queue == NULL)
+        return;
+
+    /* This also waits for an active callback. */
+    dispatch_sync_f(drive->queue, drive, stop_on_queue);
+    dispatch_release(drive->queue);
+    drive->queue = NULL;
+}
+
+static void
+mac_close(void *priv)
+{
+    free(priv);
 }
 
 void *
 ioctl_open(cdrom_t *dev, const char *drv)
 {
-    mac_drive_t *drive = connect_drive(drv);
+    mac_drive_t *drive = (mac_drive_t *) calloc(1, sizeof(mac_drive_t));
 
     if (drive == NULL)
-        return ioctl_scsi_open(dev, NULL);
+        return NULL;
+
+    snprintf(drive->path, sizeof(drive->path), "%s", drv);
 
     const ioctl_transport_t transport = {
-        .priv    = drive,
-        .command = mac_command,
-        .now     = mac_now,
-        .sleep   = mac_sleep,
-        .close   = mac_close
+        .priv       = drive,
+        .connect    = mac_connect,
+        .disconnect = mac_disconnect,
+        .command    = mac_command,
+        .now        = mac_now,
+        .start      = mac_start,
+        .stop       = mac_stop,
+        .close      = mac_close
     };
 
     return ioctl_scsi_open(dev, &transport);

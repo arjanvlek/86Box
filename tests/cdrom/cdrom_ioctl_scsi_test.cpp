@@ -17,12 +17,14 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -56,7 +58,24 @@ fault(const uint32_t sense, const uint32_t ms = 1)
 
 class SimDrive {
 public:
-    uint64_t              now = 1000;
+    std::mutex            m; /* Protects everything that is not atomic. */
+    std::atomic<uint64_t> now { 1000 };
+
+    /* The disc, the tray and the USB connection. */
+    bool                  present = true;
+    std::deque<uint32_t>  pending; /* Sense codes for the next commands, except the event command. */
+    std::deque<int>       events;
+    bool                  has_events = true, eject_works = true;
+    std::atomic<int>      ejects { 0 }, connects { 0 }, disconnects { 0 }, event_polls { 0 }, stops { 0 };
+    ioctl_connect_t       connect_result = IOCTL_CONNECTED;
+    bool                  connect_hangs  = false;
+    std::atomic<bool>     cancel_seen { false };
+    void                (*callback)(void *, ioctl_host_event_t) = nullptr;
+    void                 *callback_arg                          = nullptr;
+
+    /* Called before each command without a lock, so a test can delay or change things. */
+    std::function<void(uint8_t)> hook;
+
     uint16_t              profile = 0x0008;
     std::vector<uint8_t>  full, normal;
     std::set<uint32_t>    bad;
@@ -88,17 +107,75 @@ public:
         };
     }
 
+    /* A disc with one data track. */
+    void setDisc(const uint8_t minutes)
+    {
+        full = {
+            0, 46, 1, 1,
+            1, 0x14, 0, 0xa0, 0, 0, 0, 0, 1,       0, 0,
+            1, 0x14, 0, 0xa1, 0, 0, 0, 0, 1,       0, 0,
+            1, 0x14, 0, 0xa2, 0, 0, 0, 0, minutes, 0, 0,
+            1, 0x14, 0, 1,    0, 0, 0, 0, 0,       2, 0
+        };
+    }
+
+    void remove()
+    {
+        std::lock_guard<std::mutex> l(m);
+        present = false;
+        events.push_back(3);
+    }
+
+    void insert(const uint8_t minutes)
+    {
+        std::lock_guard<std::mutex> l(m);
+        setDisc(minutes);
+        present = true;
+        events.push_back(2);
+        pending.push_back(0x062800);
+    }
+
+    void with(const std::function<void()> &f)
+    {
+        std::lock_guard<std::mutex> l(m);
+        f();
+    }
+
+    void notify(const ioctl_host_event_t event) { callback(callback_arg, event); }
+
     ioctl_transport_t transport()
     {
         ioctl_transport_t t = {};
 
         t.priv    = this;
+        t.connect = [](void *p, int (*cancelled)(void *), void *arg) {
+            SimDrive *d = static_cast<SimDrive *>(p);
+
+            d->connects++;
+            while (d->connect_hangs) {
+                if (cancelled(arg)) {
+                    d->cancel_seen = true;
+                    return IOCTL_CONNECT_ERROR;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::lock_guard<std::mutex> l(d->m);
+            return d->connect_result;
+        };
+        t.disconnect = [](void *p) {
+            EXPECT_EQ(static_cast<SimDrive *>(p)->active, 0);
+            static_cast<SimDrive *>(p)->disconnects++;
+        };
         t.command = [](void *p, const uint8_t *cdb, int, uint8_t *data, uint32_t len, uint32_t timeout,
                        ioctl_cmd_result_t *res) {
             static_cast<SimDrive *>(p)->command(cdb, data, len, timeout, res);
         };
-        t.now   = [](void *p) { return static_cast<SimDrive *>(p)->now; };
-        t.sleep = [](void *p, uint32_t ms) { static_cast<SimDrive *>(p)->now += ms; };
+        t.now   = [](void *p) { return static_cast<SimDrive *>(p)->now.load(); };
+        t.start = [](void *p, void (*callback)(void *, ioctl_host_event_t), void *arg) {
+            static_cast<SimDrive *>(p)->callback     = callback;
+            static_cast<SimDrive *>(p)->callback_arg = arg;
+        };
+        t.stop  = [](void *p) { static_cast<SimDrive *>(p)->stops++; };
         t.close = [](void *p) { static_cast<SimDrive *>(p)->closed++; };
         return t;
     }
@@ -122,6 +199,12 @@ private:
             overlaps++;
         if (real_delay_ms)
             std::this_thread::sleep_for(std::chrono::milliseconds(real_delay_ms));
+        std::function<void(uint8_t)> h;
+        with([&] { h = hook; });
+        if (h)
+            h(cdb[0]);
+
+        std::lock_guard<std::mutex> l(m);
 
         Answer               a;
         std::vector<uint8_t> out;
@@ -162,9 +245,40 @@ private:
                 out[2361] = uint8_t(lba);
                 break;
             }
+            case 0x4a:
+                event_polls++;
+                out = { 0, 6, 0x84, 0x10, 0, 0, 0, 0 };
+                if (!has_events)
+                    a = fault(0x052000);
+                else if (!events.empty()) {
+                    out[2] = 0x04;
+                    out[4] = uint8_t(events.front());
+                    events.pop_front();
+                }
+                break;
+            case 0x1e:
+                EXPECT_EQ(cdb[4], 0);
+                break;
+            case 0x1b:
+                EXPECT_EQ(cdb[4], 2); /* Never close the tray. */
+                ejects++;
+                if (eject_works) {
+                    present = false;
+                    events.push_back(3);
+                } else
+                    a = fault(0x055302);
+                break;
             default:
                 a = fault(0x052000);
                 break;
+        }
+
+        if ((cdb[0] != 0x4a) && (cdb[0] != 0x1b) && (cdb[0] != 0x1e)) {
+            if (!pending.empty()) {
+                a = fault(pending.front());
+                pending.pop_front();
+            } else if (!present)
+                a = fault(0x023a00);
         }
 
         if (a.ms > timeout) {
@@ -191,10 +305,15 @@ private:
     }
 };
 
-/* What the stand-in for the platform code connects to; null = no access to the drive. */
+/* What the stand-in for the platform code connects to. */
 SimDrive                                *sim = nullptr;
 std::function<void(cdrom_t *, void *)>   on_activate;
+std::function<void()>                    on_load;
+std::atomic<int>                         loads { 0 }; /* Calls to cdrom_update_status(). */
+bool                                     worker = false;
+const cdrom_ops_t                       *real_ops;
 cdrom_ops_t                              hooked_ops;
+const ioctl_scsi_times_t                 default_times = ioctl_scsi_times;
 
 class IoctlScsiTest : public ::testing::Test {
 protected:
@@ -210,6 +329,11 @@ protected:
         dev->cd_status = CD_STATUS_EMPTY;
         sim            = &drive;
         on_activate    = nullptr;
+        on_load        = nullptr;
+        loads          = 0;
+        worker         = false;
+
+        ioctl_scsi_times = default_times;
     }
 
     void TearDown() override
@@ -288,7 +412,7 @@ TEST_F(IoctlScsiTest, UnreadableSectorIsAnErrorWithoutSecondAttempt)
 {
     load();
     drive.bad          = { 100 };
-    const auto start   = drive.now;
+    const auto start   = drive.now.load();
     const auto command = drive.opcodes.size();
 
     EXPECT_EQ(read(100), -1);
@@ -354,7 +478,7 @@ TEST_F(IoctlScsiTest, BothAttemptsStayInTheLimit)
     Answer slow;
     slow.ms     = 60000;
     drive.reads = { fault(0x062900, 4000), slow };
-    auto start  = drive.now;
+    auto start  = drive.now.load();
     EXPECT_EQ(read(1), -1);
     EXPECT_EQ(drive.timeouts.back(), 2000u);
     EXPECT_EQ(drive.now - start, 6000u);
@@ -405,7 +529,7 @@ TEST_F(IoctlScsiTest, EmptyDriveStaysSelected)
 
 TEST_F(IoctlScsiTest, UnavailableDriveStaysSelected)
 {
-    sim = nullptr;
+    drive.connect_result = IOCTL_IN_USE;
     load();
     EXPECT_TRUE(empty());
     EXPECT_EQ(dev->cd_status, CD_STATUS_EMPTY);
@@ -425,23 +549,6 @@ TEST_F(IoctlScsiTest, AcceptsReportsFromTheConnection)
     drive.tocs   = { fault(0x062800) };
     load();
     EXPECT_FALSE(empty());
-}
-
-TEST_F(IoctlScsiTest, WaitsForTheDiscToStart)
-{
-    for (int i = 0; i < 32; i++)
-        drive.tur.push_back(fault(0x020401));
-    load();
-    EXPECT_FALSE(empty());
-    cdrom_exit(0);
-
-    /* But not without a limit. */
-    for (int i = 0; i < 1000; i++)
-        drive.tur.push_back(fault(0x020401));
-    const auto start = drive.now;
-    load();
-    EXPECT_TRUE(empty());
-    EXPECT_LE(drive.now - start, 16000u);
 }
 
 TEST_F(IoctlScsiTest, UsesNormalTocIfThereIsNoFullToc)
@@ -563,6 +670,528 @@ TEST_F(IoctlScsiTest, CloseWaitsForAnActiveRead)
     audio.join();
     EXPECT_EQ(result, 1);
 }
+/* Blocks a command until the test continues it. */
+class Gate {
+public:
+    void wait()
+    {
+        reached = true;
+        while (!opened)
+            std::this_thread::yield();
+    }
+    std::atomic<bool> reached { false }, opened { false };
+};
+
+/*
+ * Tests with the worker thread. The poll interval is short, and settle() waits for a
+ * number of polls, so that an incorrect second notification has time to occur.
+ */
+class IoctlWorkerTest : public IoctlScsiTest {
+protected:
+    /* Members, because the worker uses them until TearDown() is complete. */
+    Gate             gate;
+    std::atomic<int> tocs { 0 };
+
+    void SetUp() override
+    {
+        IoctlScsiTest::SetUp();
+        worker                         = true;
+        ioctl_scsi_times.poll_interval = 2;
+        ioctl_scsi_times.eject_wait    = 20;
+        drive.setDisc(10);
+    }
+
+    static bool eventually(const std::function<bool()> &f)
+    {
+        for (int i = 0; i < 3000; i++) {
+            if (f())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    void settle(const int polls = 12)
+    {
+        const int start = drive.event_polls;
+
+        ASSERT_TRUE(eventually([&] { return drive.event_polls >= (start + polls); }));
+    }
+
+    static uint32_t lastBlock(const int minutes) { return uint32_t(minutes) * 60 * 75 - 151; }
+
+    uint32_t capacity() { return dev->ops->get_last_block(dev->local); }
+
+    bool ready() { return !empty(); }
+
+    static double seconds(const std::function<void()> &f)
+    {
+        const auto start = std::chrono::steady_clock::now();
+
+        f();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+};
+
+TEST_F(IoctlWorkerTest, NoChangeWithoutReports)
+{
+    load();
+    settle();
+    EXPECT_EQ(loads, 0);
+    EXPECT_TRUE(ready());
+    EXPECT_EQ(read(1), 1);
+}
+
+TEST_F(IoctlWorkerTest, RemovesAndInsertsDiscs)
+{
+    load();
+    for (int i = 1; i <= 3; i++) {
+        drive.remove();
+        ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+        EXPECT_EQ(read(1), 0);
+        settle();
+        EXPECT_EQ(loads, i - 1);
+
+        drive.insert(uint8_t(20 + i));
+        ASSERT_TRUE(eventually([&] { return ready(); }));
+        EXPECT_EQ(capacity(), lastBlock(20 + i));
+        EXPECT_EQ(dev->cdrom_capacity, lastBlock(20 + i));
+        EXPECT_EQ(read(1), 1);
+        settle();
+        EXPECT_EQ(loads, i);
+    }
+}
+
+/* All reports that one inserted disc can give, in different orders. */
+TEST_F(IoctlWorkerTest, GivesOneNotificationForEachDisc)
+{
+    struct {
+        const char           *name;
+        std::deque<int>       events;
+        std::deque<uint32_t>  pending;
+    } const cases[] = {
+        { "event, then sense",  { 2 },          { 0x062800 }           },
+        { "sense only",         {},             { 0x062800 }           },
+        { "sense twice",        { 2 },          { 0x062800, 0x062800 } },
+        { "removal first",      { 3 },          { 0x023a00, 0x062800 } },
+        { "removal many times", { 3, 3 },       { 0x023a00, 0x023a00, 0x023a00, 0x023a00, 0x062800 } },
+        { "both events",        { 3, 2 },       { 0x062800 }           },
+        { "reset also",         { 2 },          { 0x062900, 0x062800 } },
+        { "event only",         { 2 },          {}                     }
+    };
+    uint8_t minutes = 20;
+    int     count   = 0;
+
+    load();
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.name);
+        drive.with([&] {
+            drive.setDisc(++minutes);
+            drive.events  = c.events;
+            drive.pending = c.pending;
+        });
+        ASSERT_TRUE(eventually([&] { return loads == (count + 1); }));
+        ASSERT_TRUE(eventually([&] { return ready(); }));
+        settle();
+        EXPECT_EQ(loads, ++count);
+        EXPECT_EQ(capacity(), lastBlock(minutes));
+        EXPECT_TRUE(ready());
+
+        /* A late event for the same disc is not a new disc. */
+        drive.with([&] { drive.events = { 2 }; });
+        settle();
+        EXPECT_EQ(loads, count);
+        EXPECT_TRUE(ready());
+    }
+}
+
+TEST_F(IoctlWorkerTest, GuestReadGetsTheReport)
+{
+    /* The worker does not poll here, so only the read can see the change. */
+    ioctl_scsi_times.poll_interval = 1000000;
+    load();
+    drive.with([&] {
+        drive.setDisc(30);
+        drive.pending = { 0x062800 };
+    });
+    EXPECT_EQ(read(1), 0);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(loads, 1);
+    EXPECT_EQ(capacity(), lastBlock(30));
+}
+
+TEST_F(IoctlWorkerTest, ReadsWaitForThePublication)
+{
+    uint8_t          data[2448];
+    std::atomic<int> result { 99 };
+
+    load();
+    on_load = [&] { gate.wait(); };
+    drive.remove();
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return gate.reached.load(); }));
+
+    drive.with([&] { drive.lbas.clear(); });
+    std::thread guest([&] { result = dev->ops->read_sector(dev->local, data, 7); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(result, 99);
+    drive.with([&] { EXPECT_TRUE(drive.lbas.empty()); });
+
+    gate.opened = true;
+    guest.join();
+    EXPECT_EQ(result, 1);
+    EXPECT_EQ(data[0], 7);
+    EXPECT_EQ(loads, 1);
+}
+
+TEST_F(IoctlWorkerTest, DriveIsGoneDuringThePublication)
+{
+    load();
+    on_load = [&] {
+        drive.with([&] { drive.connect_result = IOCTL_ABSENT; });
+        drive.notify(IOCTL_DRIVE_GONE);
+    };
+    drive.remove();
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return drive.disconnects == 1; }));
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    EXPECT_TRUE(empty());
+    EXPECT_EQ(read(1), 0);
+}
+
+TEST_F(IoctlWorkerTest, DiscChangesWhileItsDataIsRead)
+{
+    load();
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    drive.with([&] {
+        /* The first table of contents belongs to a disc that is replaced immediately. */
+        drive.hook = [&](const uint8_t op) {
+            if ((op == 0x00) && (tocs == 1)) {
+                tocs = 2;
+                drive.insert(40);
+            }
+            if ((op == 0x43) && (tocs == 0))
+                tocs = 1;
+        };
+    });
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    settle();
+    EXPECT_EQ(tocs, 2);
+    EXPECT_EQ(loads, 1);
+    EXPECT_EQ(capacity(), lastBlock(40));
+}
+
+TEST_F(IoctlWorkerTest, EjectButtonOpensTheTray)
+{
+    load();
+    drive.with([&] {
+        drive.hook = [&](const uint8_t op) {
+            /* The guest must see an empty drive before the tray opens. */
+            if (op == 0x1b)
+                EXPECT_EQ(dev->cd_status, CD_STATUS_EMPTY);
+        };
+        drive.events = { 1 };
+    });
+    ASSERT_TRUE(eventually([&] { return drive.ejects == 1; }));
+    settle();
+    EXPECT_EQ(drive.ejects, 1);
+    EXPECT_EQ(loads, 0);
+    EXPECT_TRUE(empty());
+    EXPECT_STREQ(dev->image_path, "ioctl://optical/usb:1:2:3:Test");
+
+    std::vector<uint8_t> ops;
+    drive.with([&] { ops = drive.opcodes; });
+    const auto eject = std::find(ops.begin(), ops.end(), 0x1b);
+    ASSERT_NE(eject, ops.begin());
+    EXPECT_EQ(*(eject - 1), 0x1e);
+
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(loads, 1);
+}
+
+TEST_F(IoctlWorkerTest, EjectButtonWorksWithoutAUsableDisc)
+{
+    drive.profile = 0x0010;
+    load();
+    drive.with([&] { drive.events = { 1 }; });
+    ASSERT_TRUE(eventually([&] { return drive.ejects == 1; }));
+}
+
+TEST_F(IoctlWorkerTest, DiscComesBackIfTheEjectFails)
+{
+    drive.eject_works = false;
+    load();
+    drive.with([&] { drive.events = { 1 }; });
+    ASSERT_TRUE(eventually([&] { return drive.ejects == 1; }));
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    settle();
+    EXPECT_EQ(loads, 1);
+    EXPECT_EQ(drive.ejects, 1);
+}
+
+TEST_F(IoctlWorkerTest, EjectButtonWorksDuringContinuousReads)
+{
+    load();
+    std::atomic<bool> stop { false };
+    std::thread       guest([&] {
+        uint8_t data[2448];
+
+        while (!stop)
+            dev->ops->read_sector(dev->local, data, 1);
+    });
+    drive.with([&] { drive.events = { 1 }; });
+    EXPECT_TRUE(eventually([&] { return drive.ejects == 1; }));
+    stop = true;
+    guest.join();
+    EXPECT_EQ(drive.overlaps, 0);
+}
+
+TEST_F(IoctlWorkerTest, DataOfAnActiveReadIsDiscarded)
+{
+    uint8_t          data[2448];
+    std::atomic<int> result { 99 };
+
+    load();
+    drive.with([&] { drive.hook = [&](const uint8_t op) { if (op == 0xbe) gate.wait(); }; });
+    std::thread guest([&] { result = dev->ops->read_sector(dev->local, data, 7); });
+    ASSERT_TRUE(eventually([&] { return gate.reached.load(); }));
+    drive.notify(IOCTL_DRIVE_GONE);
+    gate.opened = true;
+    guest.join();
+
+    /* The command itself was successful. */
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(data[0], 0);
+}
+
+TEST_F(IoctlWorkerTest, ReconnectsAfterTheCableIsRemoved)
+{
+    load();
+    for (int i = 1; i <= 2; i++) {
+        drive.notify(IOCTL_DRIVE_GONE);
+        ASSERT_TRUE(eventually([&] { return drive.disconnects == i; }));
+        ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+        EXPECT_EQ(read(1), 0);
+
+        /* A different drive, and then the correct one. */
+        drive.with([&] { drive.connect_result = IOCTL_ABSENT; });
+        const int before = drive.connects;
+        drive.notify(IOCTL_DRIVE_ARRIVED);
+        ASSERT_TRUE(eventually([&] { return drive.connects == (before + 1); }));
+        EXPECT_TRUE(empty());
+
+        drive.with([&] { drive.connect_result = IOCTL_CONNECTED; });
+        drive.notify(IOCTL_DRIVE_ARRIVED);
+        ASSERT_TRUE(eventually([&] { return ready(); }));
+        settle();
+        EXPECT_EQ(loads, i);
+        EXPECT_EQ(read(1), 1);
+    }
+}
+
+TEST_F(IoctlWorkerTest, ConnectsADriveThatIsAbsentAtStart)
+{
+    drive.connect_result = IOCTL_ABSENT;
+    load();
+    EXPECT_TRUE(empty());
+    drive.with([&] { drive.connect_result = IOCTL_CONNECTED; });
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(loads, 1);
+}
+
+TEST_F(IoctlWorkerTest, DoesNotTakeADriveThatIsInUse)
+{
+    drive.connect_result = IOCTL_IN_USE;
+    load();
+
+    /* The notifications also report drives that are already connected. */
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(drive.connects, 1);
+
+    drive.with([&] { drive.connect_result = IOCTL_CONNECTED; });
+    drive.notify(IOCTL_DRIVE_GONE);
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(drive.connects, 2);
+}
+
+TEST_F(IoctlWorkerTest, EmptyStatusIsRestored)
+{
+    load();
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    dev->cd_status = CD_STATUS_STOPPED;
+    EXPECT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+}
+
+TEST_F(IoctlWorkerTest, WaitsForTheDiscToStart)
+{
+    for (int i = 0; i < 20; i++)
+        drive.tur.push_back(fault(0x020401));
+    load();
+    EXPECT_TRUE(empty());
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    settle();
+    EXPECT_EQ(loads, 1);
+}
+
+TEST_F(IoctlWorkerTest, StopsReadingAnUnreadableDisc)
+{
+    load();
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    drive.insert(0);
+    drive.with([&] { drive.full.clear(); drive.normal.clear(); drive.opcodes.clear(); });
+    settle(40);
+    EXPECT_EQ(loads, 0);
+    drive.with([&] { EXPECT_LE(std::count(drive.opcodes.begin(), drive.opcodes.end(), 0x43), 12); });
+
+    drive.remove();
+    settle();
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(loads, 1);
+}
+
+TEST_F(IoctlWorkerTest, WorksWithoutTheEventCommand)
+{
+    drive.has_events = false;
+    load();
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(loads, 1);
+    EXPECT_EQ(drive.event_polls, 1);
+}
+
+TEST_F(IoctlWorkerTest, WaitingReadGoesBeforeTheWorker)
+{
+    std::atomic<int> result { 99 };
+
+    /* Block the first of the two commands of a poll, and let a read wait for it. */
+    ioctl_scsi_times.poll_interval = 100;
+    load();
+    drive.with([&] {
+        drive.opcodes.clear();
+        drive.hook = [&](const uint8_t op) { if ((op == 0x4a) && !gate.reached) gate.wait(); };
+    });
+    ASSERT_TRUE(eventually([&] { return gate.reached.load(); }));
+    std::thread guest([&] { uint8_t data[2448]; result = dev->ops->read_sector(dev->local, data, 7); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(result, 99);
+    gate.opened = true;
+    guest.join();
+    EXPECT_EQ(result, 1);
+    drive.with([&] {
+        ASSERT_GE(drive.opcodes.size(), 2u);
+        EXPECT_EQ(drive.opcodes[0], 0x4a);
+        EXPECT_EQ(drive.opcodes[1], 0xbe);
+    });
+}
+
+/* The guest and the CD audio thread: there is always a read that waits. */
+TEST_F(IoctlWorkerTest, WaitingReadsDoNotStopTheWorker)
+{
+    std::atomic<bool>        stop { false };
+    std::vector<std::thread> guests;
+
+    ioctl_scsi_times.poll_late = 20;
+    load();
+    drive.with([&] {
+        drive.hook = [](const uint8_t op) {
+            if (op == 0xbe)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        };
+    });
+    for (int i = 0; i < 4; i++)
+        guests.emplace_back([&] {
+            uint8_t data[2448];
+
+            while (!stop)
+                dev->ops->read_sector(dev->local, data, 1);
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    drive.with([&] { drive.events = { 1 }; });
+    EXPECT_TRUE(eventually([&] { return drive.ejects == 1; }));
+    stop = true;
+    for (auto &t : guests)
+        t.join();
+    EXPECT_EQ(drive.overlaps, 0);
+}
+
+TEST_F(IoctlWorkerTest, WaitOfAReadHasALimit)
+{
+    load();
+    ioctl_scsi_times.read_wait = 50;
+    drive.with([&] { drive.hook = [&](const uint8_t op) { if (op == 0x4a) gate.wait(); }; });
+    ASSERT_TRUE(eventually([&] { return gate.reached.load(); }));
+    EXPECT_EQ(read(1), -1);
+    EXPECT_TRUE(isZero());
+    gate.opened = true;
+    EXPECT_TRUE(eventually([&] { return read(1) == 1; }));
+}
+
+TEST_F(IoctlWorkerTest, ClosesDuringAWorkerCommandAndAWaitingRead)
+{
+    std::atomic<int> result { 99 };
+
+    load();
+    drive.with([&] { drive.hook = [&](const uint8_t op) { if (op == 0x4a) gate.wait(); }; });
+    ASSERT_TRUE(eventually([&] { return gate.reached.load(); }));
+
+    const cdrom_ops_t *ops   = dev->ops;
+    void              *local = dev->local;
+    std::thread        guest([&] { uint8_t data[2448]; result = ops->read_sector(local, data, 7); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    std::thread closer([&] { cdrom_exit(0); });
+
+    /* The waiting read stops immediately, and does not send its command. */
+    EXPECT_TRUE(eventually([&] { return result == 0; }));
+    EXPECT_EQ(drive.closed, 0);
+    gate.opened = true;
+    guest.join();
+    closer.join();
+    EXPECT_EQ(drive.closed, 1);
+    EXPECT_EQ(drive.disconnects, 1);
+    EXPECT_EQ(drive.stops, 1);
+    EXPECT_TRUE(drive.lbas.empty());
+}
+
+TEST_F(IoctlWorkerTest, ClosesDuringAConnection)
+{
+    drive.connect_result = IOCTL_ABSENT;
+    load();
+    drive.connect_hangs = true;
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    ASSERT_TRUE(eventually([&] { return drive.connects == 2; }));
+    EXPECT_LT(seconds([&] { cdrom_exit(0); }), 1.0);
+    EXPECT_TRUE(drive.cancel_seen);
+    EXPECT_EQ(drive.closed, 1);
+    EXPECT_EQ(drive.disconnects, 0);
+}
+
+TEST_F(IoctlWorkerTest, ClosesDuringAPublication)
+{
+    load();
+    on_load = [&] { gate.wait(); };
+    drive.remove();
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return gate.reached.load(); }));
+    std::thread closer([&] { cdrom_exit(0); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(drive.closed, 0);
+    gate.opened = true;
+    closer.join();
+    EXPECT_EQ(drive.closed, 1);
+    EXPECT_EQ(dev->local, nullptr);
+    EXPECT_EQ(dev->cd_status, CD_STATUS_EMPTY);
+}
 } // namespace
 
 extern "C" {
@@ -572,18 +1201,25 @@ uint64_t tsc        = 0;
 void *
 image_open(cdrom_t *dev, const char *)
 {
-    void *local;
+    const ioctl_transport_t t     = sim->transport();
+    void                   *local = ioctl_scsi_open(dev, &t);
 
-    if (sim != nullptr) {
-        const ioctl_transport_t t = sim->transport();
-        local                     = ioctl_scsi_open(dev, &t);
-    } else
-        local = ioctl_scsi_open(dev, nullptr);
-
-    if ((local != nullptr) && on_activate) {
-        hooked_ops          = *dev->ops;
-        hooked_ops.activate = [](void *l) { on_activate(&cdrom[0], l); };
-        dev->ops            = &hooked_ops;
+    if (local != nullptr) {
+        real_ops        = dev->ops;
+        hooked_ops      = *dev->ops;
+        hooked_ops.load = [](const void *l) {
+            loads++;
+            if (on_load)
+                on_load();
+            real_ops->load(l);
+        };
+        hooked_ops.activate = [](void *l) {
+            if (on_activate)
+                on_activate(&cdrom[0], l);
+            if (worker)
+                real_ops->activate(l);
+        };
+        dev->ops = &hooked_ops;
     }
     return local;
 }

@@ -23,10 +23,17 @@
 extern "C" {
 #endif
 
-/* The limit for one command, in ms. A drive is reset when it reaches this limit. */
-#define IOCTL_CMD_TIMEOUT 6000
-/* Do not start a second attempt with less time than this, in ms. */
-#define IOCTL_CMD_MIN_TIME 1000
+/* All times are in ms. The tests use shorter times. */
+typedef struct ioctl_scsi_times_t {
+    uint32_t command;       /* Limit for one command. A drive is reset when it reaches this limit. */
+    uint32_t second_try;    /* Do not start a second attempt with less time than this. */
+    uint32_t read_wait;     /* The longest wait of a read before its own command starts. */
+    uint32_t poll_interval;
+    uint32_t poll_late;     /* After this wait, the worker goes before the reads that wait. */
+    uint32_t eject_wait;    /* Time for the disc to disappear after an eject. */
+} ioctl_scsi_times_t;
+
+extern ioctl_scsi_times_t ioctl_scsi_times;
 
 typedef struct ioctl_cmd_result_t {
     int      sent;      /* The host accepted the command and reported its end. */
@@ -37,24 +44,49 @@ typedef struct ioctl_cmd_result_t {
     uint8_t  sense[18];
 } ioctl_cmd_result_t;
 
+typedef enum ioctl_connect_t {
+    IOCTL_CONNECTED = 0,
+    IOCTL_ABSENT,        /* The drive is not connected to the host. */
+    IOCTL_IN_USE,        /* Another application uses the drive. */
+    IOCTL_CONNECT_ERROR
+} ioctl_connect_t;
+
+typedef enum ioctl_host_event_t {
+    IOCTL_DRIVE_ARRIVED = 0, /* Some drive was connected, possibly a different one. */
+    IOCTL_DRIVE_GONE         /* The drive of this transport was disconnected. */
+} ioctl_host_event_t;
+
 /* Access to one drive. The tests replace this with a simulated drive. */
 typedef struct ioctl_transport_t {
     void *priv;
+    /*
+     * Take the drive. This can take many seconds, so it must stop when cancelled(arg)
+     * is not 0. After a failure, no resources of the drive stay in use.
+     */
+    ioctl_connect_t (*connect)(void *priv, int (*cancelled)(void *arg), void *arg);
+    /* Release the drive. connect() can be called again after this. */
+    void (*disconnect)(void *priv);
     /* Send one command that reads "len" bytes (0 = no data), and wait for its end.
        "data" is always aligned to 16 bytes. */
     void (*command)(void *priv, const uint8_t *cdb, int cdb_len, uint8_t *data, uint32_t len,
                     uint32_t timeout_ms, ioctl_cmd_result_t *res);
     /* Monotonic time in ms. */
     uint64_t (*now)(void *priv);
-    void (*sleep)(void *priv, uint32_t ms);
-    /* Release the drive. No other function is called after this. */
+    /*
+     * Start and stop the notifications. The callback can come from any thread. It can come
+     * immediately for drives that are already connected. After stop() there are no more
+     * callbacks, and none is active.
+     */
+    void (*start)(void *priv, void (*callback)(void *arg, ioctl_host_event_t event), void *arg);
+    void (*stop)(void *priv);
+    /* Free the transport. The drive is already released. */
     void (*close)(void *priv);
 } ioctl_transport_t;
 
 /*
- * Create the backend and set dev->ops. A NULL transport gives a valid backend for a
- * drive that is not available, which is always empty. Return NULL, with the transport
- * closed, only if there is not sufficient memory.
+ * Create the backend, try to connect and set dev->ops. The backend is also valid, but
+ * empty, if the drive is not available. Return NULL, with the transport closed, only if
+ * there is not sufficient memory.
  */
 extern void *ioctl_scsi_open(cdrom_t *dev, const ioctl_transport_t *transport);
 

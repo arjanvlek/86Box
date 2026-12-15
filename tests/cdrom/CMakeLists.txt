@@ -79,7 +79,6 @@ if(BUILD_TESTING)
             ../../src/cdrom/cdrom_table.c
             ../../src/plat/cdrom_ioctl_scsi.c
             ../../src/plat/cdrom_ioctl_toc.c
-            ../../src/plat/thread_posix.c
             ../../src/utils/crc.c
             ../../src/utils/crc32.c
         )

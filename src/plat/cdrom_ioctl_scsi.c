@@ -17,18 +17,18 @@
 #ifdef ENABLE_IOCTL_LOG
 #include <stdarg.h>
 #endif
-#include <stdatomic.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/cdrom.h>
 #include <86box/log.h>
 #include <86box/plat_unused.h>
 #include <86box/scsi_device.h>
-#include <86box/thread.h>
 #include <86box/cdrom_ioctl_scsi.h>
 #include <86box/cdrom_ioctl_toc.h>
 
@@ -39,18 +39,72 @@
 /* Read the Q data at the current position, without the main data. */
 #define SECTOR_CURRENT_POS 0xffffffff
 
-/* A disc needs approximately 8 seconds to start. */
-#define READY_TIMEOUT      15000
-#define READY_INTERVAL     250
+/* The most events that one change can leave in the queue of the drive. */
+#define MAX_EVENTS         8
+/* Attempts to read the data of a disc, before the worker waits for a change. */
+#define MAX_DISC_ATTEMPTS  5
 
+/* Codes of GET EVENT STATUS NOTIFICATION, media class. */
+#define EVENT_NONE         0
+#define EVENT_EJECT        1
+#define EVENT_NEW_MEDIA    2
+#define EVENT_REMOVAL      3
+
+ioctl_scsi_times_t ioctl_scsi_times = {
+    .command       = 6000,
+    .second_try    = 1000,
+    .read_wait     = 7000,
+    .poll_interval = 500,
+    .poll_late     = 2000,
+    .eject_wait    = 3000
+};
+
+typedef enum disc_state_t {
+    STATE_DISCONNECTED = 0,
+    STATE_DENIED,     /* The drive is connected, but not available to us. */
+    STATE_NO_DISC,
+    STATE_PREPARING,  /* The worker reads the data of a new disc. */
+    STATE_PUBLISHING, /* The worker tells the core about the new disc. */
+    STATE_READY
+} disc_state_t;
+
+/*
+ * Two locks protect this structure. The command lock ("busy") gives the right to send one
+ * command. "mutex" protects all other fields, and is never held during a command or a
+ * call to the core.
+ */
 typedef struct ioctl_t {
     cdrom_t          *dev;
     void             *log;
     ioctl_transport_t drive;
-    int               connected;
-    atomic_int        ready; /* The disc data is valid, and the disc is still the same. */
-    mutex_t          *cmd_mutex;
-    ioctl_toc_t       toc;
+
+    pthread_mutex_t   mutex;
+    pthread_cond_t    cond; /* Signals each change of the fields below. */
+    int               busy;
+    int               readers;        /* Reads that wait for the command lock. */
+    int               worker_waiting;
+    uint64_t          worker_since;   /* Start of that wait. */
+    int               worker_granted; /* The command lock was passed to the worker. */
+    int               active_reads;   /* Threads in read_sector(). */
+    int               closing;
+
+    disc_state_t      state;
+    uint32_t          generation; /* Increases with each report of a change. */
+    int               connected;  /* The transport holds the drive. */
+    int               wake;
+    int               arrived;
+    int               set_empty;  /* The core does not know yet that the disc is gone. */
+    ioctl_toc_t       toc;        /* The disc that the core knows. */
+
+    /* Only for the worker, and for ioctl_scsi_open() before the worker starts. */
+    pthread_t         worker;
+    int               worker_active;
+    int               no_events;  /* The drive has no event command. */
+    int               attempts;   /* Failed attempts to read the data of this disc. */
+    uint32_t          attempts_generation;
+    uint64_t          eject_time; /* 0 if no eject is in progress. */
+    ioctl_toc_t       prepared;
+    ioctl_toc_t       check;
 } ioctl_t;
 
 typedef enum cmd_status_t {
@@ -60,7 +114,9 @@ typedef enum cmd_status_t {
     CMD_DISC_CHANGED,
     CMD_NO_DISC,
     CMD_NOT_READY,   /* The disc is starting. */
-    CMD_GONE
+    CMD_GONE,
+    CMD_UNSUPPORTED, /* Illegal request. */
+    CMD_CANCELLED    /* Not sent: the backend closes. */
 } cmd_status_t;
 
 #ifdef ENABLE_IOCTL_LOG
@@ -116,6 +172,8 @@ send_command(const ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_
             ret = CMD_NO_DISC;
         else if ((key == SENSE_NOT_READY) && (asc == 0x04))
             ret = CMD_NOT_READY;
+        else if (key == SENSE_ILLEGAL_REQUEST)
+            ret = CMD_UNSUPPORTED;
     }
 
     if (ret != CMD_OK)
@@ -126,15 +184,167 @@ send_command(const ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_
     return ret;
 }
 
-/* For commands at connection time, when a disc change report is still expected. */
+/* Wait for a signal until a time from make_deadline(). Return 0 if that time passed. */
+static int
+wait_until(ioctl_t *ioctl, const struct timespec *deadline)
+{
+    return pthread_cond_timedwait(&ioctl->cond, &ioctl->mutex, deadline) == 0;
+}
+
+static struct timespec
+make_deadline(const uint32_t ms)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long) (ms % 1000) * 1000000;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_nsec -= 1000000000;
+        ts.tv_sec++;
+    }
+
+    return ts;
+}
+
+static uint64_t
+get_time(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return ((uint64_t) ts.tv_sec * 1000) + ((uint64_t) ts.tv_nsec / 1000000);
+}
+
+/* Get the command lock for a read. Call with the mutex held. Return 0 if this fails. */
+static int
+lock_for_read(ioctl_t *ioctl, const struct timespec *deadline)
+{
+    int in_time = 1;
+
+    ioctl->readers++;
+    while (ioctl->busy && !ioctl->closing && in_time)
+        in_time = wait_until(ioctl, deadline);
+    ioctl->readers--;
+
+    if (ioctl->busy || ioctl->closing) {
+        /* The worker can be waiting for this read only. */
+        pthread_cond_broadcast(&ioctl->cond);
+        return 0;
+    }
+
+    ioctl->busy = 1;
+
+    return 1;
+}
+
+/* The same for the worker. unlock_command() decides if it goes before a read that waits. */
+static int
+lock_for_worker(ioctl_t *ioctl)
+{
+    ioctl->worker_waiting = 1;
+    ioctl->worker_since   = get_time();
+    while (!ioctl->worker_granted && (ioctl->busy || (ioctl->readers > 0)) && !ioctl->closing)
+        pthread_cond_wait(&ioctl->cond, &ioctl->mutex);
+    ioctl->worker_waiting = 0;
+
+    if (ioctl->closing) {
+        if (ioctl->worker_granted) {
+            ioctl->worker_granted = 0;
+            ioctl->busy           = 0;
+            pthread_cond_broadcast(&ioctl->cond);
+        }
+        return 0;
+    }
+
+    ioctl->worker_granted = 0;
+    ioctl->busy           = 1;
+
+    return 1;
+}
+
+static void
+unlock_command(ioctl_t *ioctl)
+{
+    /*
+     * Pass the lock to the worker if no read waits. A guest that reads continuously would
+     * otherwise take it again each time before the worker wakes. If a read always waits,
+     * the worker gets its turn after some time, so that the eject button still works.
+     */
+    if (ioctl->worker_waiting &&
+        ((ioctl->readers == 0) || ((get_time() - ioctl->worker_since) >= ioctl_scsi_times.poll_late)))
+        ioctl->worker_granted = 1;
+    else
+        ioctl->busy = 0;
+
+    pthread_cond_broadcast(&ioctl->cond);
+}
+
+/* The disc is not available from now on. Call with the mutex held. */
+static void
+leave_ready(ioctl_t *ioctl, const disc_state_t state)
+{
+    ioctl->generation++;
+    ioctl->state     = state;
+    ioctl->set_empty = 1;
+    ioctl->wake      = 1;
+    pthread_cond_broadcast(&ioctl->cond);
+}
+
+/*
+ * A drive reports a change only one time, to whichever command comes first. So all
+ * commands come here with their result. Call with the mutex held.
+ */
+static void
+note_report(ioctl_t *ioctl, const cmd_status_t status)
+{
+    if ((status != CMD_DISC_CHANGED) && (status != CMD_NO_DISC) && (status != CMD_GONE))
+        return;
+
+    if (status == CMD_GONE) {
+        if (ioctl->state != STATE_DISCONNECTED)
+            leave_ready(ioctl, STATE_DISCONNECTED);
+    } else if (ioctl->state == STATE_READY)
+        leave_ready(ioctl, STATE_NO_DISC);
+    else if (status == CMD_DISC_CHANGED)
+        /* Part of a change that is already known. publish_disc() sees the new number. */
+        ioctl->generation++;
+    else if ((ioctl->state == STATE_PREPARING) || (ioctl->state == STATE_PUBLISHING))
+        ioctl->generation++;
+}
+
+/* Send one command from the worker. */
 static cmd_status_t
-send_setup_command(const ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *data,
-                   const uint32_t len, const uint32_t min_len, uint32_t *received)
+worker_command(ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *data,
+               const uint32_t len, const uint32_t min_len, uint32_t *received)
+{
+    cmd_status_t ret = CMD_CANCELLED;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (lock_for_worker(ioctl)) {
+        if (ioctl->connected) {
+            pthread_mutex_unlock(&ioctl->mutex);
+            ret = send_command(ioctl, cdb, cdb_len, data, len, min_len, ioctl_scsi_times.command, received);
+            pthread_mutex_lock(&ioctl->mutex);
+            note_report(ioctl, ret);
+        }
+        unlock_command(ioctl);
+    }
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
+}
+
+/* The same, but try again after a report that has no relation to the command. */
+static cmd_status_t
+worker_command_retry(ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *data,
+                     const uint32_t len, const uint32_t min_len, uint32_t *received)
 {
     cmd_status_t ret = CMD_ERROR;
 
     for (int i = 0; i < 3; i++) {
-        ret = send_command(ioctl, cdb, cdb_len, data, len, min_len, IOCTL_CMD_TIMEOUT, received);
+        ret = worker_command(ioctl, cdb, cdb_len, data, len, min_len, received);
         if ((ret != CMD_ATTENTION) && (ret != CMD_DISC_CHANGED))
             break;
     }
@@ -142,32 +352,47 @@ send_setup_command(const ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, 
     return ret;
 }
 
-static int
-wait_until_ready(const ioctl_t *ioctl)
+static cmd_status_t
+test_unit_ready(ioctl_t *ioctl)
 {
-    const uint8_t  cdb[6] = { GPCMD_TEST_UNIT_READY };
-    const uint64_t start  = ioctl->drive.now(ioctl->drive.priv);
+    const uint8_t cdb[6] = { GPCMD_TEST_UNIT_READY };
 
-    while (1) {
-        const cmd_status_t ret = send_setup_command(ioctl, cdb, 6, NULL, 0, 0, NULL);
+    return worker_command_retry(ioctl, cdb, 6, NULL, 0, 0, NULL);
+}
 
-        if (ret != CMD_NOT_READY)
-            return ret == CMD_OK;
-        if ((ioctl->drive.now(ioctl->drive.priv) - start) >= READY_TIMEOUT)
-            return 0;
+/* Return the next event of the media class. */
+static int
+get_event(ioctl_t *ioctl)
+{
+    /* Polled, media class. */
+    const uint8_t cdb[10] = { GPCMD_GET_EVENT_STATUS_NOTIFICATION, 1, 0, 0, 0x10, 0, 0, 0, 8, 0 };
+    _Alignas(16) uint8_t buf[8];
 
-        ioctl->drive.sleep(ioctl->drive.priv, READY_INTERVAL);
+    if (ioctl->no_events)
+        return EVENT_NONE;
+
+    const cmd_status_t status = worker_command(ioctl, cdb, 10, buf, sizeof(buf), sizeof(buf), NULL);
+
+    if (status == CMD_UNSUPPORTED) {
+        ioctl_log(ioctl->log, "The drive does not report events\n");
+        ioctl->no_events = 1;
     }
+
+    /* Bit 7: no event. */
+    if ((status != CMD_OK) || (buf[2] & 0x80) || ((buf[2] & 0x07) != 0x04))
+        return EVENT_NONE;
+
+    return buf[4] & 0x0f;
 }
 
 /* Very old drives have no GET CONFIGURATION. These are always CD drives. */
 static int
-is_cd(const ioctl_t *ioctl)
+is_cd(ioctl_t *ioctl)
 {
     const uint8_t cdb[10] = { GPCMD_GET_CONFIGURATION, 0, 0, 0, 0, 0, 0, 0, 8, 0 };
     _Alignas(16) uint8_t buf[8];
 
-    if (send_setup_command(ioctl, cdb, 10, buf, sizeof(buf), sizeof(buf), NULL) != CMD_OK)
+    if (worker_command_retry(ioctl, cdb, 10, buf, sizeof(buf), sizeof(buf), NULL) != CMD_OK)
         return 1;
 
     const int profile = (buf[6] << 8) | buf[7];
@@ -178,7 +403,7 @@ is_cd(const ioctl_t *ioctl)
 }
 
 static int
-read_toc(ioctl_t *ioctl)
+read_toc(ioctl_t *ioctl, ioctl_toc_t *toc)
 {
     uint8_t  cdb[10]  = { GPCMD_READ_TOC_PMA_ATIP, 0x02 }; /* MSF */
     uint8_t *buf      = (uint8_t *) malloc(IOCTL_TOC_BUF_SIZE);
@@ -194,16 +419,16 @@ read_toc(ioctl_t *ioctl)
     /* Format 2, from session 1. */
     cdb[2] = 0x02;
     cdb[6] = 0x01;
-    ret    = (send_setup_command(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &received) == CMD_OK) &&
-             ioctl_toc_parse_full(&ioctl->toc, buf, received);
+    ret    = (worker_command_retry(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &received) == CMD_OK) &&
+             ioctl_toc_parse_full(toc, buf, received);
 
     if (!ret) {
         ioctl_log(ioctl->log, "No full table of contents, all tracks are in session 1\n");
 
         /* Format 0, from track 1. */
         cdb[2] = 0x00;
-        ret    = (send_setup_command(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &received) == CMD_OK) &&
-                 ioctl_toc_parse_normal(&ioctl->toc, buf, received);
+        ret    = (worker_command_retry(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &received) == CMD_OK) &&
+                 ioctl_toc_parse_normal(toc, buf, received);
     }
 
     free(buf);
@@ -211,35 +436,361 @@ read_toc(ioctl_t *ioctl)
     return ret;
 }
 
-static void
-read_disc_data(ioctl_t *ioctl)
+/* Read the data of a disc that is ready into "prepared". Do not try forever if this fails. */
+static int
+prepare_disc(ioctl_t *ioctl, const uint32_t generation)
 {
-    if (!wait_until_ready(ioctl))
-        ioctl_log(ioctl->log, "No disc, or the disc is not ready\n");
-    else if (!is_cd(ioctl))
+    if (generation != ioctl->attempts_generation) {
+        ioctl->attempts            = 0;
+        ioctl->attempts_generation = generation;
+    }
+    if (ioctl->attempts >= MAX_DISC_ATTEMPTS)
+        return 0;
+
+    if (!is_cd(ioctl)) {
         ioctl_log(ioctl->log, "This disc type is not supported\n");
-    else if (!read_toc(ioctl))
+        ioctl->attempts = MAX_DISC_ATTEMPTS;
+    } else if (read_toc(ioctl, &ioctl->prepared)) {
+        ioctl->attempts = 0;
+        return 1;
+    } else {
         ioctl_log(ioctl->log, "The table of contents is not readable\n");
+        ioctl->attempts++;
+    }
+
+    return 0;
+}
+
+static int
+is_closing(void *priv)
+{
+    ioctl_t *ioctl = (ioctl_t *) priv;
+    int      ret;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl->closing;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
+}
+
+/* Only called when the drive is not connected, so no other thread uses the transport. */
+static void
+connect_drive(ioctl_t *ioctl)
+{
+    const ioctl_connect_t result = ioctl->drive.connect(ioctl->drive.priv, is_closing, ioctl);
+
+    ioctl_log(ioctl->log, "Connect: result %i\n", result);
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (result == IOCTL_CONNECTED) {
+        ioctl->connected = 1;
+        ioctl->state     = STATE_NO_DISC;
+        ioctl->generation++;
+    } else
+        ioctl->state = (result == IOCTL_ABSENT) ? STATE_DISCONNECTED : STATE_DENIED;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    ioctl->no_events  = 0;
+    ioctl->eject_time = 0;
+}
+
+static void
+disconnect_drive(ioctl_t *ioctl)
+{
+    int release = 0;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (lock_for_worker(ioctl)) {
+        release          = ioctl->connected;
+        ioctl->connected = 0;
+        unlock_command(ioctl);
+    }
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    /* No other thread can start a command now. */
+    if (release)
+        ioctl->drive.disconnect(ioctl->drive.priv);
+}
+
+/* With the disc mechanism in our control, the button only sends a request. */
+static void
+eject_disc(ioctl_t *ioctl)
+{
+    const uint8_t allow[6] = { GPCMD_PREVENT_REMOVAL };
+    const uint8_t eject[6] = { GPCMD_START_STOP_UNIT, 0, 0, 0, 0x02, 0 };
+
+    ioctl_log(ioctl->log, "Eject request\n");
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (ioctl->state == STATE_READY)
+        leave_ready(ioctl, STATE_NO_DISC);
+    const int cancelled = ioctl->closing;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    if (cancelled)
+        return;
+
+    cdrom_set_empty(ioctl->dev);
+
+    (void) worker_command_retry(ioctl, allow, 6, NULL, 0, 0, NULL);
+    if (worker_command_retry(ioctl, eject, 6, NULL, 0, 0, NULL) == CMD_OK)
+        ioctl->eject_time = ioctl->drive.now(ioctl->drive.priv);
     else
-        atomic_store(&ioctl->ready, 1);
+        ioctl_log(ioctl->log, "The eject failed\n");
+}
+
+/*
+ * Remove all reports of earlier changes. Return 1 if the disc is ready, and the number of
+ * events in *events. An eject request is processed here, because it is also removed.
+ */
+static int
+drain_reports(ioctl_t *ioctl, int *events)
+{
+    *events = 0;
+
+    for (int i = 0; i < MAX_EVENTS; i++) {
+        const int event = get_event(ioctl);
+
+        if (event == EVENT_EJECT) {
+            eject_disc(ioctl);
+            return 0;
+        }
+        if (event == EVENT_NONE)
+            break;
+        ioctl->attempts = 0;
+        (*events)++;
+    }
+
+    return test_unit_ready(ioctl) == CMD_OK;
+}
+
+/* Make a new disc available to the core. */
+static void
+publish_disc(ioctl_t *ioctl)
+{
+    int      events;
+    uint32_t generation;
+
+    if (!drain_reports(ioctl, &events))
+        return;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (ioctl->state != STATE_NO_DISC) {
+        pthread_mutex_unlock(&ioctl->mutex);
+        return;
+    }
+    generation   = ioctl->generation;
+    ioctl->state = STATE_PREPARING;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    const int ready = prepare_disc(ioctl, generation) && drain_reports(ioctl, &events) && (events == 0);
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (!ready || (generation != ioctl->generation) || (ioctl->state != STATE_PREPARING) || ioctl->closing) {
+        if (ioctl->state == STATE_PREPARING)
+            ioctl->state = STATE_NO_DISC;
+        pthread_mutex_unlock(&ioctl->mutex);
+        return;
+    }
+    ioctl->state     = STATE_PUBLISHING;
+    ioctl->set_empty = 0;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    /* This calls ioctl_load(). The guest gets its notification here, so reads must wait. */
+    ioctl_log(ioctl->log, "New disc: cdrom_update_status()\n");
+    cdrom_update_status(ioctl->dev);
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (ioctl->state == STATE_PUBLISHING) {
+        if (generation == ioctl->generation)
+            ioctl->state = STATE_READY;
+        else
+            leave_ready(ioctl, STATE_NO_DISC);
+    }
+    pthread_cond_broadcast(&ioctl->cond);
+    pthread_mutex_unlock(&ioctl->mutex);
+}
+
+/* An event alone is not sufficient: it can also belong to the disc that is already active. */
+static void
+verify_disc(ioctl_t *ioctl)
+{
+    const int ok = read_toc(ioctl, &ioctl->check);
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if ((ioctl->state == STATE_READY) && !ioctl->closing &&
+        (!ok || (memcmp(&ioctl->check, &ioctl->toc, sizeof(ioctl_toc_t)) != 0)))
+        leave_ready(ioctl, STATE_NO_DISC);
+    pthread_mutex_unlock(&ioctl->mutex);
+}
+
+static disc_state_t
+get_state(ioctl_t *ioctl)
+{
+    disc_state_t ret;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl->state;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
+}
+
+static void
+poll_drive(ioctl_t *ioctl)
+{
+    const int event = get_event(ioctl);
+
+    if (event == EVENT_EJECT) {
+        eject_disc(ioctl);
+        return;
+    }
+
+    const cmd_status_t status = test_unit_ready(ioctl);
+
+    /* The next disc gets its own attempts, also if the drive reports only an event. */
+    if ((event != EVENT_NONE) || (status == CMD_NO_DISC))
+        ioctl->attempts = 0;
+
+    if (ioctl->eject_time != 0) {
+        /* Do not publish the disc again while the tray opens. */
+        if ((status == CMD_OK) &&
+            ((ioctl->drive.now(ioctl->drive.priv) - ioctl->eject_time) < ioctl_scsi_times.eject_wait))
+            return;
+        ioctl->eject_time = 0;
+    }
+
+    if (status != CMD_OK)
+        return;
+
+    switch (get_state(ioctl)) {
+        case STATE_NO_DISC:
+            publish_disc(ioctl);
+            break;
+        case STATE_READY:
+            if ((event == EVENT_NEW_MEDIA) || (event == EVENT_REMOVAL))
+                verify_disc(ioctl);
+            break;
+        default:
+            break;
+    }
+}
+
+static void *
+worker_thread(void *priv)
+{
+    ioctl_t *ioctl = (ioctl_t *) priv;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    while (!ioctl->closing) {
+        const struct timespec deadline = make_deadline(ioctl_scsi_times.poll_interval);
+
+        while (!ioctl->wake && !ioctl->closing && wait_until(ioctl, &deadline))
+            ;
+        if (ioctl->closing)
+            break;
+
+        const int lost    = ioctl->connected && (ioctl->state == STATE_DISCONNECTED);
+        const int arrived = ioctl->arrived;
+
+        ioctl->wake    = 0;
+        ioctl->arrived = 0;
+
+        /*
+         * Repeat this at each poll. The audio thread sets the drive status to "stopped"
+         * after a read without a disc, and can replace the "empty" status.
+         */
+        const int empty   = ioctl->set_empty || (ioctl->state != STATE_READY);
+
+        ioctl->set_empty  = 0;
+        pthread_mutex_unlock(&ioctl->mutex);
+
+        if (empty)
+            cdrom_set_empty(ioctl->dev);
+        if (lost)
+            disconnect_drive(ioctl);
+
+        /* Without access, wait until the drive is connected again. */
+        if (arrived && (get_state(ioctl) == STATE_DISCONNECTED))
+            connect_drive(ioctl);
+        if (get_state(ioctl) >= STATE_NO_DISC)
+            poll_drive(ioctl);
+
+        pthread_mutex_lock(&ioctl->mutex);
+    }
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return NULL;
+}
+
+/* Can come from any thread, so leave all work to the worker. */
+static void
+host_event(void *priv, const ioctl_host_event_t event)
+{
+    ioctl_t *ioctl = (ioctl_t *) priv;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    if (event == IOCTL_DRIVE_GONE)
+        note_report(ioctl, CMD_GONE);
+    else {
+        ioctl->arrived = 1;
+        ioctl->wake    = 1;
+        pthread_cond_broadcast(&ioctl->cond);
+    }
+    pthread_mutex_unlock(&ioctl->mutex);
 }
 
 /* Shared functions (cdrom_ops_t interface). */
 static int
 ioctl_get_track_info(const void *local, const uint32_t track, const int end, track_info_t *ti)
 {
-    const ioctl_t *ioctl = (const ioctl_t *) local;
+    ioctl_t *ioctl = (ioctl_t *) local;
+    int      ret;
 
-    return ioctl_toc_get_track_info(&ioctl->toc, track, end, ti);
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl_toc_get_track_info(&ioctl->toc, track, end, ti);
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
 }
 
 static void
 ioctl_get_raw_track_info(const void *local, int *num, uint8_t *rti)
 {
-    const ioctl_t *ioctl = (const ioctl_t *) local;
+    ioctl_t *ioctl = (ioctl_t *) local;
 
+    pthread_mutex_lock(&ioctl->mutex);
     *num = ioctl->toc.num;
     memcpy(rti, ioctl->toc.rti, (size_t) ioctl->toc.num * sizeof(raw_track_info_t));
+    pthread_mutex_unlock(&ioctl->mutex);
+}
+
+/*
+ * Send the command of a read. Both attempts together stay in the limit for one command.
+ * Call with the command lock and without the mutex.
+ */
+static cmd_status_t
+read_cd(ioctl_t *ioctl, const uint32_t lba, uint8_t *data)
+{
+    /* READ CD, 1 sector: all main data and the formatted Q data. */
+    const uint8_t  cdb[12] = { GPCMD_READ_CD, 0,
+                               (lba >> 24) & 0xff, (lba >> 16) & 0xff, (lba >> 8) & 0xff, lba & 0xff,
+                               0, 0, 1, 0xf8, 0x02, 0 };
+    const uint64_t start   = ioctl->drive.now(ioctl->drive.priv);
+    cmd_status_t   ret     = send_command(ioctl, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE,
+                                          ioctl_scsi_times.command, NULL);
+
+    if (ret == CMD_ATTENTION) {
+        /* This occurs after a reset. */
+        const uint64_t used = ioctl->drive.now(ioctl->drive.priv) - start;
+
+        if (((used + ioctl_scsi_times.second_try) <= ioctl_scsi_times.command) && !is_closing(ioctl))
+            ret = send_command(ioctl, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE,
+                               (uint32_t) (ioctl_scsi_times.command - used), NULL);
+    }
+
+    return ret;
 }
 
 /*
@@ -249,61 +800,60 @@ ioctl_get_raw_track_info(const void *local, int *num, uint8_t *rti)
 static int
 ioctl_read_sector(const void *local, uint8_t *buffer, const uint32_t sector)
 {
-    ioctl_t       *ioctl    = (ioctl_t *) local;
-    const int      sub_only = (sector == SECTOR_CURRENT_POS);
-    const uint32_t lba      = sub_only ? ioctl->dev->seek_pos : sector;
-    cmd_status_t   status   = CMD_NO_DISC;
-    int            ret;
-    _Alignas(16) uint8_t data[READ_CD_SIZE];
+    ioctl_t              *ioctl    = (ioctl_t *) local;
+    const int             sub_only = (sector == SECTOR_CURRENT_POS);
+    const uint32_t        lba      = sub_only ? ioctl->dev->seek_pos : sector;
+    const struct timespec deadline = make_deadline(ioctl_scsi_times.read_wait);
+    int                   in_time  = 1;
+    int                   ret      = 0;
+    _Alignas(16) uint8_t  data[READ_CD_SIZE];
 
-    /* READ CD, 1 sector: all main data and the formatted Q data. */
-    const uint8_t cdb[12] = { GPCMD_READ_CD, 0,
-                              (lba >> 24) & 0xff, (lba >> 16) & 0xff, (lba >> 8) & 0xff, lba & 0xff,
-                              0, 0, 1, 0xf8, 0x02, 0 };
+#ifdef ENABLE_IOCTL_LOG
+    const uint64_t start = ioctl->drive.now(ioctl->drive.priv);
+    uint64_t       begin = start;
+#endif
 
-    /* The emulation thread and the CD audio thread both read sectors. */
-    if (ioctl->connected)
-        thread_wait_mutex(ioctl->cmd_mutex);
+    pthread_mutex_lock(&ioctl->mutex);
+    ioctl->active_reads++;
 
-    if (atomic_load(&ioctl->ready)) {
-        const uint64_t start = ioctl->drive.now(ioctl->drive.priv);
+    /* The guest already knows the new disc, so this read must not fail. */
+    while ((ioctl->state == STATE_PUBLISHING) && !ioctl->closing && in_time)
+        in_time = wait_until(ioctl, &deadline);
 
-        status = send_command(ioctl, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE,
-                              IOCTL_CMD_TIMEOUT, NULL);
+    const uint32_t generation = ioctl->generation;
 
-        if (status == CMD_ATTENTION) {
-            /* This occurs after a reset. Both attempts together must stay in the limit. */
-            const uint64_t used = ioctl->drive.now(ioctl->drive.priv) - start;
+    if (!in_time)
+        ret = -1;
+    else if ((ioctl->state == STATE_READY) && !ioctl->closing) {
+        if (!lock_for_read(ioctl, &deadline))
+            ret = ioctl->closing ? 0 : -1;
+        else {
+            /* The disc can change during the wait and during the command. */
+            if (generation == ioctl->generation) {
+                pthread_mutex_unlock(&ioctl->mutex);
+#ifdef ENABLE_IOCTL_LOG
+                begin = ioctl->drive.now(ioctl->drive.priv);
+#endif
+                const cmd_status_t status = read_cd(ioctl, lba, data);
 
-            if ((used + IOCTL_CMD_MIN_TIME) <= IOCTL_CMD_TIMEOUT)
-                status = send_command(ioctl, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE,
-                                      (uint32_t) (IOCTL_CMD_TIMEOUT - used), NULL);
+                pthread_mutex_lock(&ioctl->mutex);
+                note_report(ioctl, status);
+                if (generation == ioctl->generation)
+                    ret = (status == CMD_OK) ? 1 : -1;
+            }
+            unlock_command(ioctl);
         }
-
-        /* The table of contents is not valid for a different disc. */
-        if ((status == CMD_DISC_CHANGED) || (status == CMD_NO_DISC) || (status == CMD_GONE))
-            atomic_store(&ioctl->ready, 0);
-
-        ioctl_log(ioctl->log, "Read LBA %u: status %i after %u ms\n", lba, status,
-                  (unsigned) (ioctl->drive.now(ioctl->drive.priv) - start));
     }
 
-    if (ioctl->connected)
-        thread_release_mutex(ioctl->cmd_mutex);
+#ifdef ENABLE_IOCTL_LOG
+    ioctl_log(ioctl->log, "Read LBA %u: result %i, waited %u ms, read %u ms\n", lba, ret,
+              (unsigned) (begin - start), (unsigned) (ioctl->drive.now(ioctl->drive.priv) - begin));
+#endif
 
-    switch (status) {
-        case CMD_OK:
-            ret = 1;
-            break;
-        case CMD_DISC_CHANGED:
-        case CMD_NO_DISC:
-        case CMD_GONE:
-            ret = 0;
-            break;
-        default:
-            ret = -1;
-            break;
-    }
+    /* ioctl_close() can free the structure as soon as the mutex is released. */
+    ioctl->active_reads--;
+    pthread_cond_broadcast(&ioctl->cond);
+    pthread_mutex_unlock(&ioctl->mutex);
 
     if (ret > 0) {
         if (!sub_only)
@@ -320,17 +870,27 @@ ioctl_read_sector(const void *local, uint8_t *buffer, const uint32_t sector)
 static uint8_t
 ioctl_get_track_type(const void *local, const uint32_t sector)
 {
-    const ioctl_t *ioctl = (const ioctl_t *) local;
+    ioctl_t *ioctl = (ioctl_t *) local;
+    uint8_t  ret;
 
-    return ioctl_toc_get_track_type(&ioctl->toc, sector);
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl_toc_get_track_type(&ioctl->toc, sector);
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
 }
 
 static uint32_t
 ioctl_get_last_block(const void *local)
 {
-    const ioctl_t *ioctl = (const ioctl_t *) local;
+    ioctl_t *ioctl = (ioctl_t *) local;
+    uint32_t ret;
 
-    return ioctl_toc_get_last_block(&ioctl->toc);
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl_toc_get_last_block(&ioctl->toc);
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
 }
 
 static int
@@ -351,25 +911,61 @@ ioctl_is_dvd(UNUSED(const void *local))
 static int
 ioctl_has_audio(const void *local)
 {
-    const ioctl_t *ioctl = (const ioctl_t *) local;
+    ioctl_t *ioctl = (ioctl_t *) local;
+    int      ret;
 
-    return ioctl->toc.has_audio;
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl->toc.has_audio;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
 }
 
 static int
 ioctl_has_data(const void *local)
 {
-    const ioctl_t *ioctl = (const ioctl_t *) local;
+    ioctl_t *ioctl = (ioctl_t *) local;
+    int      ret;
 
-    return ioctl->toc.has_data;
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl->toc.has_data;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
 }
 
 static int
 ioctl_is_empty(const void *local)
 {
+    return get_state((ioctl_t *) local) != STATE_READY;
+}
+
+/* cdrom_update_status() calls this from publish_disc(), with the data already checked. */
+static void
+ioctl_load(const void *local)
+{
     ioctl_t *ioctl = (ioctl_t *) local;
 
-    return !atomic_load(&ioctl->ready);
+    pthread_mutex_lock(&ioctl->mutex);
+    if (ioctl->state == STATE_PUBLISHING)
+        ioctl->toc = ioctl->prepared;
+    pthread_mutex_unlock(&ioctl->mutex);
+}
+
+/* The core is ready for calls from the worker only from here on. */
+static void
+ioctl_activate(void *local)
+{
+    ioctl_t *ioctl = (ioctl_t *) local;
+
+    if (ioctl->worker_active)
+        return;
+
+    if (pthread_create(&ioctl->worker, NULL, worker_thread, ioctl) == 0) {
+        ioctl->worker_active = 1;
+        ioctl->drive.start(ioctl->drive.priv, host_event, ioctl);
+    } else
+        ioctl_log(ioctl->log, "No worker thread, disc changes are not detected\n");
 }
 
 static void
@@ -377,16 +973,31 @@ ioctl_close(void *local)
 {
     ioctl_t *ioctl = (ioctl_t *) local;
 
-    if (ioctl->connected) {
-        /* Wait for an active read on the CD audio thread. */
-        thread_wait_mutex(ioctl->cmd_mutex);
-        atomic_store(&ioctl->ready, 0);
-        thread_release_mutex(ioctl->cmd_mutex);
+    pthread_mutex_lock(&ioctl->mutex);
+    ioctl->closing = 1;
+    pthread_cond_broadcast(&ioctl->cond);
+    pthread_mutex_unlock(&ioctl->mutex);
 
-        ioctl->drive.close(ioctl->drive.priv);
+    /* dev->ops and dev->local are still valid here, so the worker can complete its step. */
+    if (ioctl->worker_active) {
+        ioctl->drive.stop(ioctl->drive.priv);
+        pthread_join(ioctl->worker, NULL);
+        /* cdrom_unload() did this before, but the worker can have published a disc since. */
+        cdrom_set_empty(ioctl->dev);
     }
 
-    thread_close_mutex(ioctl->cmd_mutex);
+    /* The CD audio thread can still be in a read. */
+    pthread_mutex_lock(&ioctl->mutex);
+    while (ioctl->active_reads > 0)
+        pthread_cond_wait(&ioctl->cond, &ioctl->mutex);
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    if (ioctl->connected)
+        ioctl->drive.disconnect(ioctl->drive.priv);
+    ioctl->drive.close(ioctl->drive.priv);
+
+    pthread_cond_destroy(&ioctl->cond);
+    pthread_mutex_destroy(&ioctl->mutex);
     log_close(ioctl->log);
     free(ioctl);
 }
@@ -402,7 +1013,9 @@ static const cdrom_ops_t ioctl_ops = {
     .has_audio          = ioctl_has_audio,
     .has_data           = ioctl_has_data,
     .is_empty           = ioctl_is_empty,
-    .close              = ioctl_close
+    .close              = ioctl_close,
+    .load               = ioctl_load,
+    .activate           = ioctl_activate
 };
 
 /* Public functions. */
@@ -410,29 +1023,30 @@ void *
 ioctl_scsi_open(cdrom_t *dev, const ioctl_transport_t *transport)
 {
     ioctl_t *ioctl = (ioctl_t *) calloc(1, sizeof(ioctl_t));
-    mutex_t *mutex = thread_create_mutex();
+    char     n[64];
 
-    if ((ioctl == NULL) || (mutex == NULL)) {
-        if (mutex != NULL)
-            thread_close_mutex(mutex);
-        free(ioctl);
-        if (transport != NULL)
-            transport->close(transport->priv);
+    if (ioctl == NULL) {
+        transport->close(transport->priv);
         return NULL;
     }
 
-    char n[64];
-
     snprintf(n, sizeof(n), "CD-ROM %i IOCtl", dev->id + 1);
-    ioctl->log       = log_open(n);
-    ioctl->dev       = dev;
-    ioctl->cmd_mutex = mutex;
-    atomic_init(&ioctl->ready, 0);
+    ioctl->log   = log_open(n);
+    ioctl->dev   = dev;
+    ioctl->drive = *transport;
+    pthread_mutex_init(&ioctl->mutex, NULL);
+    pthread_cond_init(&ioctl->cond, NULL);
 
-    if (transport != NULL) {
-        ioctl->drive     = *transport;
-        ioctl->connected = 1;
-        read_disc_data(ioctl);
+    connect_drive(ioctl);
+
+    /* If the disc is not ready yet, the worker makes it available later. */
+    if (ioctl->connected && (test_unit_ready(ioctl) == CMD_OK) && prepare_disc(ioctl, ioctl->generation)) {
+        pthread_mutex_lock(&ioctl->mutex);
+        if (ioctl->state == STATE_NO_DISC) {
+            ioctl->toc   = ioctl->prepared;
+            ioctl->state = STATE_READY;
+        }
+        pthread_mutex_unlock(&ioctl->mutex);
     }
 
     dev->ops = &ioctl_ops;
