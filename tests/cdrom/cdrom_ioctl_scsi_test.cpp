@@ -77,11 +77,18 @@ public:
     std::function<void(uint8_t)> hook;
 
     uint16_t              profile = 0x0008;
+    uint32_t              last_block = 3829983; /* READ CAPACITY, for DVDs. */
+    uint32_t              block_size = 2048;
+    bool                  refuses_q = false, empty_q = false;
+    std::vector<uint8_t>  structure;
+    Answer                structure_answer;
+    std::vector<uint8_t>  structure_cdb;
     std::vector<uint8_t>  full, normal;
     std::set<uint32_t>    bad;
     std::deque<Answer>    tur, reads, config, tocs; /* Used first, in this order. */
     std::vector<uint8_t>  opcodes;
-    std::vector<uint32_t> lbas, timeouts;
+    std::vector<uint32_t> lbas, timeouts, counts;
+    uint8_t               dvd_seed = 0; /* Makes the data of two DVDs different. */
     std::atomic<int>      active { 0 }, overlaps { 0 };
     std::atomic<int>      closed { 0 };
     int                   real_delay_ms = 0;
@@ -243,8 +250,41 @@ private:
                 out[2352] = (lba < 4350) ? 0x41 : 0x01;
                 out[2353] = (lba < 4350) ? 0x01 : 0x02;
                 out[2361] = uint8_t(lba);
+                if (cdb[10] == 0)
+                    out.resize(2352);
+                else if (refuses_q)
+                    a = fault(0x052400);
+                else if (empty_q)
+                    std::fill(out.begin() + 2352, out.end(), 0);
+                if (lba > 8849)
+                    a = fault(0x052100);
                 break;
             }
+            case 0xa8: {
+                const uint32_t lba = (cdb[2] << 24) | (cdb[3] << 16) | (cdb[4] << 8) | cdb[5];
+
+                lbas.push_back(lba);
+                counts.push_back(cdb[9]);
+                EXPECT_EQ(len, cdb[9] * 2048u);
+                EXPECT_LE(lba + cdb[9] - 1, last_block);
+                a = next(reads);
+                for (uint32_t i = lba; i < (lba + cdb[9]); i++) {
+                    if (bad.count(i))
+                        a = fault(0x031100, 2400);
+                    out.insert(out.end(), 2048, uint8_t(i + dvd_seed));
+                }
+                break;
+            }
+            case 0x25:
+                for (const uint32_t v : { last_block, block_size })
+                    for (int i = 24; i >= 0; i -= 8)
+                        out.push_back(uint8_t(v >> i));
+                break;
+            case 0xad:
+                a   = structure_answer;
+                out = structure;
+                structure_cdb.assign(cdb, cdb + 12);
+                break;
             case 0x4a:
                 event_polls++;
                 out = { 0, 6, 0x84, 0x10, 0, 0, 0, 0 };
@@ -581,8 +621,9 @@ TEST_F(IoctlScsiTest, UnreadableOrUnsupportedDiscIsEmpty)
     cdrom_exit(0);
 
     SimDrive dvd;
-    dvd.profile = 0x0010;
-    sim         = &dvd;
+    dvd.profile    = 0x0010;
+    dvd.block_size = 512;
+    sim            = &dvd;
     load();
     EXPECT_TRUE(empty());
     cdrom_exit(0);
@@ -594,6 +635,252 @@ TEST_F(IoctlScsiTest, UnreadableOrUnsupportedDiscIsEmpty)
     load();
     EXPECT_FALSE(empty());
     cdrom_exit(0);
+}
+
+TEST_F(IoctlScsiTest, LoadsDvd)
+{
+    drive.profile = 0x0010;
+    load();
+    EXPECT_EQ(dev->cd_status, CD_STATUS_DVD);
+    /* Not the 1151849 that a table of contents can hold. */
+    EXPECT_EQ(dev->cdrom_capacity, 3829983u);
+    EXPECT_EQ(dev->ops->is_dvd(dev->local), 1);
+    EXPECT_FALSE(dev->ops->has_audio(dev->local));
+    EXPECT_TRUE(dev->ops->has_data(dev->local));
+
+    /* 2: the core adds the error detection data if the guest asks for it. */
+    ASSERT_EQ(read(3829983), 2);
+    EXPECT_EQ(drive.lbas.back(), 3829983u);
+    EXPECT_EQ(drive.opcodes.back(), 0xa8);
+    EXPECT_EQ(buf[0], 0x00);
+    EXPECT_EQ(buf[1], 0xff);
+    EXPECT_EQ(buf[10], 0xff);
+    EXPECT_EQ(buf[11], 0x00);
+    EXPECT_EQ(buf[15], 0x01);
+    for (int i = 16; i < 2064; i++)
+        ASSERT_EQ(buf[i], uint8_t(3829983)) << i;
+    EXPECT_TRUE(isZero(2064, 2352));
+    EXPECT_EQ(buf[2352 + 1], 0x40); /* Data track. */
+
+    drive.bad = { 5 };
+    EXPECT_EQ(read(5), -1);
+    EXPECT_TRUE(isZero());
+}
+
+TEST_F(IoctlScsiTest, ReadsAheadOnDvd)
+{
+    using List = std::vector<uint32_t>;
+
+    drive.profile    = 0x0010;
+    drive.last_block = 1040;
+    load();
+
+    /* One sector first, then blocks, and not after the end of the disc. */
+    for (uint32_t i = 1000; i <= 1040; i++) {
+        ASSERT_EQ(read(i), 2) << i;
+        ASSERT_EQ(buf[16], uint8_t(i)) << i;
+        ASSERT_EQ(buf[2063], uint8_t(i)) << i;
+    }
+    EXPECT_EQ(drive.lbas, (List { 1000, 1001, 1017, 1033 }));
+    EXPECT_EQ(drive.counts, (List { 1, 16, 16, 8 }));
+
+    /* Reads in a different order use single sectors. Data that is available needs no command. */
+    drive.lbas.clear();
+    drive.counts.clear();
+    for (const uint32_t i : { 500u, 300u, 100u, 1035u, 0u }) {
+        ASSERT_EQ(read(i), 2) << i;
+        ASSERT_EQ(buf[16], uint8_t(i)) << i;
+    }
+    EXPECT_EQ(drive.lbas, (List { 500, 300, 100, 0 }));
+    EXPECT_EQ(drive.counts, (List { 1, 1, 1, 1 }));
+}
+
+TEST_F(IoctlScsiTest, BadDvdSectorDoesNotAffectOthers)
+{
+    drive.profile = 0x0010;
+    drive.bad     = { 1005 };
+    load();
+    for (uint32_t i = 1000; i < 1040; i++) {
+        const auto start = drive.now.load();
+
+        ASSERT_EQ(read(i), (i == 1005) ? -1 : 2) << i;
+        if (i == 1005)
+            EXPECT_TRUE(isZero());
+        else
+            ASSERT_EQ(buf[16], uint8_t(i)) << i;
+        EXPECT_LE(drive.now - start, 6000u) << i;
+    }
+    /* The block fails one time. Then 16 single sectors, and blocks again. */
+    EXPECT_EQ(drive.counts[1], 16u);
+    for (int i = 2; i < 18; i++)
+        EXPECT_EQ(drive.counts[i], 1u) << i;
+    EXPECT_EQ(drive.counts[18], 16u);
+    EXPECT_EQ(drive.lbas[18], 1017u);
+}
+
+TEST_F(IoctlScsiTest, NoReadAheadForCd)
+{
+    load();
+    for (uint32_t i = 100; i < 140; i++)
+        ASSERT_EQ(read(i), 1);
+    EXPECT_EQ(drive.lbas.size(), 40u);
+}
+
+TEST_F(IoctlScsiTest, DvdPositionNeedsNoCommand)
+{
+    drive.profile = 0x0010;
+    load();
+    dev->seek_pos    = 1000;
+    const auto count = drive.opcodes.size();
+    ASSERT_EQ(read(0xffffffff), 1);
+    EXPECT_EQ(drive.opcodes.size(), count);
+    EXPECT_EQ(buf[0], 0xee);
+    EXPECT_EQ(buf[2352 + 1], 0x40);
+}
+
+TEST_F(IoctlScsiTest, ReadsDvdStructure)
+{
+    uint8_t  out[2052];
+    uint32_t info = 0;
+
+    drive.profile = 0x0010;
+    load();
+
+    /* The length field does not include its own 2 bytes. */
+    drive.structure.assign(2052, 0x77);
+    drive.structure[0] = 0x08;
+    drive.structure[1] = 0x02;
+    ASSERT_EQ(dev->ops->read_dvd_structure(dev->local, 1, 4, out, &info), 2050);
+    EXPECT_EQ(drive.structure_cdb[6], 1);
+    EXPECT_EQ(drive.structure_cdb[7], 4);
+    EXPECT_EQ(out[4], 0x77);
+    EXPECT_EQ(out[2051], 0x77);
+
+    /* A length that is larger than the data. */
+    drive.structure[0] = 0xff;
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), 2050);
+
+    drive.structure.assign({ 0, 6, 0, 0, 1, 2, 3, 4 });
+    std::memset(out, 0xee, sizeof(out));
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 1, out, &info), 6);
+    EXPECT_EQ(out[7], 4);
+    EXPECT_EQ(out[8], 0xee);
+
+    /* The guest gets the error of the drive. */
+    drive.structure_answer = fault(0x052400);
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 2, out, &info), -0x052400);
+
+    /* No answer: never 0, because the core then makes its own structure. */
+    drive.structure_answer.sent = 0;
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), -0x031100);
+
+    drive.structure_answer = fault(0x023a00);
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), -0x023a00);
+    EXPECT_TRUE(empty());
+}
+
+TEST_F(IoctlScsiTest, NoDvdStructureForCd)
+{
+    uint8_t  out[2052];
+    uint32_t info;
+
+    load();
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), -0x053000);
+    EXPECT_TRUE(drive.structure_cdb.empty());
+}
+
+TEST_F(IoctlScsiTest, MakesQDataIfTheDriveRefuses)
+{
+    drive.refuses_q = true;
+    load();
+    drive.opcodes.clear();
+    ASSERT_EQ(read(0x123), 1);
+    EXPECT_EQ(buf[100], 0x23);
+    EXPECT_EQ(buf[2352 + 1], 0x40); /* Data track, from the table of contents. */
+    EXPECT_EQ(drive.opcodes.size(), 2u);
+
+    /* It is remembered for this disc. */
+    ASSERT_EQ(read(5000), 1);
+    EXPECT_EQ(buf[2352 + 1], 0x00);
+    EXPECT_EQ(buf[2352 + 15], 0x00);
+    EXPECT_EQ(buf[2352 + 14], 0x40); /* Track 2. */
+    EXPECT_EQ(drive.opcodes.size(), 3u);
+}
+
+TEST_F(IoctlScsiTest, MakesQDataIfTheDriveGivesNone)
+{
+    drive.empty_q = true;
+    load();
+    drive.opcodes.clear();
+    ASSERT_EQ(read(0x123), 1);
+    EXPECT_EQ(buf[2352 + 1], 0x40);
+    EXPECT_EQ(drive.opcodes.size(), 1u);
+}
+
+TEST_F(IoctlScsiTest, NoSecondReadWithoutQAfterAnError)
+{
+    drive.bad = { 3000 };
+    load();
+    drive.opcodes.clear();
+    EXPECT_EQ(read(3000), -1);
+    EXPECT_EQ(drive.opcodes.size(), 1u);
+
+    /* Outside the disc. */
+    EXPECT_EQ(read(9000), -1);
+    EXPECT_EQ(drive.opcodes.size(), 2u);
+}
+
+/* A guest asks for the position before the first playback. */
+TEST_F(IoctlScsiTest, PositionBeforeTheDiscData)
+{
+    load();
+    drive.opcodes.clear();
+    dev->seek_pos = uint32_t(-150);
+    ASSERT_EQ(read(0xffffffff), 1);
+    EXPECT_TRUE(drive.opcodes.empty());
+    EXPECT_EQ(buf[2352 + 1], 0x40);
+    EXPECT_EQ(buf[2352 + 15], 0x40); /* Track 1. */
+    EXPECT_TRUE(isZero(2352 + 16, 2352 + 24)); /* Index 0. */
+
+    /* The core asks for the complete sector. Track 1 has data. */
+    ASSERT_EQ(read(uint32_t(-150)), 2);
+    EXPECT_TRUE(drive.opcodes.empty());
+    EXPECT_EQ(buf[1], 0xff);
+    EXPECT_EQ(buf[15], 0x01);
+    EXPECT_TRUE(isZero(12, 15)); /* 00:00:00 */
+    EXPECT_TRUE(isZero(16, 2352));
+    EXPECT_EQ(read(uint32_t(-2)), 2);
+
+    /* Before this area, there is nothing. */
+    EXPECT_EQ(read(uint32_t(-151)), -1);
+    cdrom_exit(0);
+
+    /* An audio CD: 2 seconds of silence. */
+    SimDrive audio;
+    for (const int i : { 5, 16, 27, 38, 49 })
+        audio.full[i] = 0x10;
+    sim = &audio;
+    load();
+    EXPECT_FALSE(dev->ops->has_data(dev->local));
+    ASSERT_EQ(read(uint32_t(-150)), 1);
+    EXPECT_TRUE(isZero(0, 2352));
+    EXPECT_EQ(buf[2352 + 1], 0x00);
+    EXPECT_EQ(buf[2352 + 15], 0x40);
+    cdrom_exit(0);
+}
+
+/* The complete path of a position request, through the core. */
+TEST_F(IoctlScsiTest, CoreGetsThePositionBeforeTheDiscData)
+{
+    uint8_t answer[16] = { 1 }; /* Format 1: current position. */
+
+    load();
+    drive.opcodes.clear();
+    dev->seek_pos = uint32_t(-150);
+    cdrom_get_current_subchannel(dev, answer, 1);
+    EXPECT_TRUE(drive.opcodes.empty());
+    EXPECT_EQ(answer[2], 1); /* Track */
+    EXPECT_EQ(answer[3], 0); /* Index */
 }
 
 TEST_F(IoctlScsiTest, ActivatesAfterTheLoadIsComplete)
@@ -914,7 +1201,9 @@ TEST_F(IoctlWorkerTest, EjectButtonOpensTheTray)
 
 TEST_F(IoctlWorkerTest, EjectButtonWorksWithoutAUsableDisc)
 {
-    drive.profile = 0x0010;
+    /* For example a blank DVD. */
+    drive.profile    = 0x0011;
+    drive.last_block = 0;
     load();
     drive.with([&] { drive.events = { 1 }; });
     ASSERT_TRUE(eventually([&] { return drive.ejects == 1; }));
@@ -1027,6 +1316,78 @@ TEST_F(IoctlWorkerTest, EmptyStatusIsRestored)
     ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
     dev->cd_status = CD_STATUS_STOPPED;
     EXPECT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+}
+
+/* Same layout and same addresses, but different data. */
+TEST_F(IoctlWorkerTest, ReadAheadIsClearedForANewDvd)
+{
+    drive.profile = 0x0010;
+    load();
+    for (uint32_t i = 10; i < 15; i++)
+        ASSERT_EQ(read(i), 2);
+    EXPECT_EQ(buf[16], 14);
+
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    EXPECT_EQ(read(15), 0);
+    EXPECT_TRUE(isZero());
+    drive.with([&] { drive.dvd_seed = 100; });
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    ASSERT_EQ(read(15), 2);
+    EXPECT_EQ(buf[16], 115);
+}
+
+TEST_F(IoctlWorkerTest, DiscChangeDuringReadAhead)
+{
+    drive.profile = 0x0010;
+    load();
+    ASSERT_EQ(read(10), 2);
+    drive.with([&] {
+        drive.lbas.clear();
+        drive.dvd_seed = 100;
+        drive.pending  = { 0x062800 };
+        drive.hook     = [&](const uint8_t op) {
+            /* Let the read get the report, and not the worker. */
+            if (op == 0x4a)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+    });
+    EXPECT_TRUE(eventually([&] { return (read(11) == 2) && (buf[16] == 111); }));
+    EXPECT_TRUE(eventually([&] { return loads == 1; }));
+}
+
+TEST_F(IoctlWorkerTest, ChangesBetweenCdAndDvd)
+{
+    load();
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    drive.with([&] { drive.profile = 0x0010; });
+    drive.insert(30);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(dev->cd_status, CD_STATUS_DVD);
+    EXPECT_EQ(capacity(), 3829983u);
+    EXPECT_EQ(read(1), 2);
+
+    /* A late event is not a new disc, but a different size is. */
+    drive.with([&] { drive.events = { 2 }; });
+    settle();
+    EXPECT_EQ(loads, 1);
+    drive.with([&] {
+        drive.last_block = 2298495;
+        drive.events     = { 2 };
+    });
+    ASSERT_TRUE(eventually([&] { return (loads == 2) && ready(); }));
+    EXPECT_EQ(capacity(), 2298495u);
+
+    drive.remove();
+    ASSERT_TRUE(eventually([&] { return dev->cd_status == CD_STATUS_EMPTY; }));
+    drive.with([&] { drive.profile = 0x0008; });
+    drive.insert(20);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    EXPECT_EQ(capacity(), lastBlock(20));
+    EXPECT_EQ(read(1), 1);
+    EXPECT_EQ(loads, 3);
 }
 
 TEST_F(IoctlWorkerTest, WaitsForTheDiscToStart)

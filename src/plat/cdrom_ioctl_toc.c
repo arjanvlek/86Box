@@ -245,11 +245,118 @@ ioctl_toc_get_last_block(const ioctl_toc_t *toc)
 {
     int64_t last = 0;
 
+    if (toc->media != IOCTL_MEDIA_CD)
+        return toc->last_block;
+
     for (int i = 0; i < toc->num; i++)
         if ((toc->rti[i].point == 0xa2) && (entry_lba(&toc->rti[i]) - 1 > last))
             last = entry_lba(&toc->rti[i]) - 1;
 
     return (uint32_t) last;
+}
+
+int
+ioctl_toc_make_single(ioctl_toc_t *toc, const int media, const uint32_t last_block)
+{
+    /* The fields hold a maximum of 255:59:74. Real drives report this for large discs. */
+    const uint32_t max = (256 * 60 * 75) - 1;
+    const uint32_t end = (last_block >= (max - 150)) ? max : (last_block + 1 + 150);
+
+    memset(toc, 0x00, sizeof(ioctl_toc_t));
+
+    if (last_block == 0)
+        return 0;
+
+    toc->num        = 4;
+    toc->media      = media;
+    toc->last_block = last_block;
+    toc->has_data   = 1;
+
+    for (int i = 0; i < toc->num; i++) {
+        toc->rti[i].session = 1;
+        toc->rti[i].adr_ctl = 0x14;
+    }
+
+    toc->rti[0].point = 0xa0;
+    toc->rti[0].pm    = 1;
+    toc->rti[1].point = 0xa1;
+    toc->rti[1].pm    = 1;
+    toc->rti[2].point = 0xa2;
+    toc->rti[2].pm    = (uint8_t) (end / (60 * 75));
+    toc->rti[2].ps    = (uint8_t) ((end / 75) % 60);
+    toc->rti[2].pf    = (uint8_t) (end % 75);
+    toc->rti[3].point = 1;
+    toc->rti[3].ps    = 2;
+
+    return 1;
+}
+
+int
+ioctl_media_from_profile(const int profile)
+{
+    if ((profile >= 0x10) && (profile <= 0x2b))
+        return IOCTL_MEDIA_DVD;
+    if ((profile >= 0x40) && (profile <= 0x43))
+        return IOCTL_MEDIA_BLURAY;
+    if ((profile >= 0x50) && (profile <= 0x5a))
+        return IOCTL_MEDIA_HDDVD;
+
+    return IOCTL_MEDIA_CD;
+}
+
+/* DVDs have more minutes than 2 BCD digits hold, so the minutes start at 0 again. */
+static void
+put_msf(uint8_t *dst, const uint32_t frames)
+{
+    dst[0] = (uint8_t) bin2bcd((int) ((frames / (60 * 75)) % 100));
+    dst[1] = (uint8_t) bin2bcd((int) ((frames / 75) % 60));
+    dst[2] = (uint8_t) bin2bcd((int) (frames % 75));
+}
+
+void
+ioctl_q_make(const ioctl_toc_t *toc, const int32_t lba, uint8_t *q)
+{
+    const int32_t frame = (lba < -150) ? 0 : (lba + 150);
+    int           track = (lba < 0) ? -1 : ioctl_toc_find_track(toc, (uint32_t) lba);
+    uint16_t      crc   = 0;
+
+    memset(q, 0x00, 12);
+
+    /* Before the first track, and after the limit of the table for large discs. */
+    for (int i = 0; (track == -1) && (i < toc->num); i++)
+        if (is_track(&toc->rti[i]))
+            track = i;
+
+    if (track != -1) {
+        const raw_track_info_t *t     = &toc->rti[track];
+        const int32_t           start = (int32_t) entry_lba(t) + 150;
+
+        q[0] = (uint8_t) (((t->adr_ctl & 0x0f) << 4) | (t->adr_ctl >> 4));
+        q[1] = (uint8_t) bin2bcd(t->point);
+        q[2] = (frame >= start) ? 1 : 0;
+        /* In the pause before a track, this time decreases to 0. */
+        put_msf(&q[3], (uint32_t) ((frame >= start) ? (frame - start) : (start - frame - 1)));
+    }
+    put_msf(&q[7], (uint32_t) frame);
+
+    for (int i = 0; i < 10; i++) {
+        crc ^= (uint16_t) (q[i] << 8);
+        for (int j = 0; j < 8; j++)
+            crc = (uint16_t) ((crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1));
+    }
+    crc   = (uint16_t) ~crc;
+    q[10] = (uint8_t) (crc >> 8);
+    q[11] = (uint8_t) crc;
+}
+
+void
+ioctl_make_header(uint8_t *dst, const uint32_t lba)
+{
+    dst[0] = 0x00;
+    memset(&dst[1], 0xff, 10);
+    dst[11] = 0x00;
+    put_msf(&dst[12], lba + 150);
+    dst[15] = 0x01;
 }
 
 void

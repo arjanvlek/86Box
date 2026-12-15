@@ -36,6 +36,10 @@
 #define FULL_SECTOR_SIZE   (RAW_SECTOR_SIZE + SUBCHANNEL_SIZE)
 /* READ CD returns the main data and 16 bytes of formatted Q. */
 #define READ_CD_SIZE       (RAW_SECTOR_SIZE + 16)
+/* Sectors in one command for sequential reads of a DVD. One command for each sector is slow. */
+#define READ_AHEAD         16
+/* The longest DVD structure: 2048 bytes and the header. */
+#define DVD_STRUCTURE_SIZE 2052
 /* Read the Q data at the current position, without the main data. */
 #define SECTOR_CURRENT_POS 0xffffffff
 
@@ -95,6 +99,15 @@ typedef struct ioctl_t {
     int               arrived;
     int               set_empty;  /* The core does not know yet that the disc is gone. */
     ioctl_toc_t       toc;        /* The disc that the core knows. */
+    int               no_q;       /* The drive cannot read Q data of this disc. */
+
+    /* Read-ahead for DVDs. The command lock protects these fields. */
+    _Alignas(16) uint8_t ahead[READ_AHEAD * COOKED_SECTOR_SIZE];
+    uint32_t          ahead_generation;
+    uint32_t          ahead_lba;
+    uint32_t          ahead_num;  /* 0 if there is no data. */
+    uint32_t          next_lba;   /* The sector after the last read. */
+    uint32_t          single_end; /* Read the sectors before this one by one, after an error. */
 
     /* Only for the worker, and for ioctl_scsi_open() before the worker starts. */
     pthread_t         worker;
@@ -142,7 +155,8 @@ ioctl_log(void *priv, const char *fmt, ...)
  */
 static cmd_status_t
 send_command(const ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *data,
-             const uint32_t len, const uint32_t min_len, const uint32_t timeout, uint32_t *received)
+             const uint32_t len, const uint32_t min_len, const uint32_t timeout,
+             ioctl_cmd_result_t *result)
 {
     ioctl_cmd_result_t res = { 0 };
     cmd_status_t       ret = CMD_ERROR;
@@ -155,8 +169,8 @@ send_command(const ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_
     /* Never use more than the buffer holds. */
     if (res.received > len)
         res.received = len;
-    if (received != NULL)
-        *received = res.received;
+    if (result != NULL)
+        *result = res;
 
     const uint8_t key  = res.sense[2] & 0x0f;
     const uint8_t asc  = res.sense[12];
@@ -317,7 +331,7 @@ note_report(ioctl_t *ioctl, const cmd_status_t status)
 /* Send one command from the worker. */
 static cmd_status_t
 worker_command(ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *data,
-               const uint32_t len, const uint32_t min_len, uint32_t *received)
+               const uint32_t len, const uint32_t min_len, ioctl_cmd_result_t *result)
 {
     cmd_status_t ret = CMD_CANCELLED;
 
@@ -325,7 +339,7 @@ worker_command(ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *d
     if (lock_for_worker(ioctl)) {
         if (ioctl->connected) {
             pthread_mutex_unlock(&ioctl->mutex);
-            ret = send_command(ioctl, cdb, cdb_len, data, len, min_len, ioctl_scsi_times.command, received);
+            ret = send_command(ioctl, cdb, cdb_len, data, len, min_len, ioctl_scsi_times.command, result);
             pthread_mutex_lock(&ioctl->mutex);
             note_report(ioctl, ret);
         }
@@ -339,12 +353,12 @@ worker_command(ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *d
 /* The same, but try again after a report that has no relation to the command. */
 static cmd_status_t
 worker_command_retry(ioctl_t *ioctl, const uint8_t *cdb, const int cdb_len, uint8_t *data,
-                     const uint32_t len, const uint32_t min_len, uint32_t *received)
+                     const uint32_t len, const uint32_t min_len, ioctl_cmd_result_t *result)
 {
     cmd_status_t ret = CMD_ERROR;
 
     for (int i = 0; i < 3; i++) {
-        ret = worker_command(ioctl, cdb, cdb_len, data, len, min_len, received);
+        ret = worker_command(ioctl, cdb, cdb_len, data, len, min_len, result);
         if ((ret != CMD_ATTENTION) && (ret != CMD_DISC_CHANGED))
             break;
     }
@@ -387,28 +401,46 @@ get_event(ioctl_t *ioctl)
 
 /* Very old drives have no GET CONFIGURATION. These are always CD drives. */
 static int
-is_cd(ioctl_t *ioctl)
+get_media(ioctl_t *ioctl)
 {
     const uint8_t cdb[10] = { GPCMD_GET_CONFIGURATION, 0, 0, 0, 0, 0, 0, 0, 8, 0 };
     _Alignas(16) uint8_t buf[8];
 
     if (worker_command_retry(ioctl, cdb, 10, buf, sizeof(buf), sizeof(buf), NULL) != CMD_OK)
-        return 1;
+        return IOCTL_MEDIA_CD;
 
     const int profile = (buf[6] << 8) | buf[7];
 
     ioctl_log(ioctl->log, "Disc profile %04X\n", profile);
 
-    return profile < 0x0010;
+    return ioctl_media_from_profile(profile);
+}
+
+/* The size from the table of contents is not correct for large DVDs. */
+static int
+read_capacity(ioctl_t *ioctl, const int media, ioctl_toc_t *toc)
+{
+    const uint8_t cdb[10] = { GPCMD_READ_CDROM_CAPACITY };
+    _Alignas(16) uint8_t buf[8];
+
+    if (worker_command_retry(ioctl, cdb, 10, buf, sizeof(buf), sizeof(buf), NULL) != CMD_OK)
+        return 0;
+
+    const uint32_t last = ((uint32_t) buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+    const uint32_t size = ((uint32_t) buf[4] << 24) | (buf[5] << 16) | (buf[6] << 8) | buf[7];
+
+    ioctl_log(ioctl->log, "Last block %u, block size %u\n", last, size);
+
+    return (size == COOKED_SECTOR_SIZE) && ioctl_toc_make_single(toc, media, last);
 }
 
 static int
 read_toc(ioctl_t *ioctl, ioctl_toc_t *toc)
 {
-    uint8_t  cdb[10]  = { GPCMD_READ_TOC_PMA_ATIP, 0x02 }; /* MSF */
-    uint8_t *buf      = (uint8_t *) malloc(IOCTL_TOC_BUF_SIZE);
-    uint32_t received = 0;
-    int      ret;
+    uint8_t            cdb[10] = { GPCMD_READ_TOC_PMA_ATIP, 0x02 }; /* MSF */
+    uint8_t           *buf     = (uint8_t *) malloc(IOCTL_TOC_BUF_SIZE);
+    ioctl_cmd_result_t res     = { 0 };
+    int                ret;
 
     if (buf == NULL)
         return 0;
@@ -419,21 +451,29 @@ read_toc(ioctl_t *ioctl, ioctl_toc_t *toc)
     /* Format 2, from session 1. */
     cdb[2] = 0x02;
     cdb[6] = 0x01;
-    ret    = (worker_command_retry(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &received) == CMD_OK) &&
-             ioctl_toc_parse_full(toc, buf, received);
+    ret    = (worker_command_retry(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &res) == CMD_OK) &&
+             ioctl_toc_parse_full(toc, buf, res.received);
 
     if (!ret) {
         ioctl_log(ioctl->log, "No full table of contents, all tracks are in session 1\n");
 
         /* Format 0, from track 1. */
         cdb[2] = 0x00;
-        ret    = (worker_command_retry(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &received) == CMD_OK) &&
-                 ioctl_toc_parse_normal(toc, buf, received);
+        ret    = (worker_command_retry(ioctl, cdb, 10, buf, IOCTL_TOC_BUF_SIZE, 4, &res) == CMD_OK) &&
+                 ioctl_toc_parse_normal(toc, buf, res.received);
     }
 
     free(buf);
 
     return ret;
+}
+
+static int
+read_disc_data(ioctl_t *ioctl, ioctl_toc_t *toc)
+{
+    const int media = get_media(ioctl);
+
+    return (media == IOCTL_MEDIA_CD) ? read_toc(ioctl, toc) : read_capacity(ioctl, media, toc);
 }
 
 /* Read the data of a disc that is ready into "prepared". Do not try forever if this fails. */
@@ -447,16 +487,13 @@ prepare_disc(ioctl_t *ioctl, const uint32_t generation)
     if (ioctl->attempts >= MAX_DISC_ATTEMPTS)
         return 0;
 
-    if (!is_cd(ioctl)) {
-        ioctl_log(ioctl->log, "This disc type is not supported\n");
-        ioctl->attempts = MAX_DISC_ATTEMPTS;
-    } else if (read_toc(ioctl, &ioctl->prepared)) {
+    if (read_disc_data(ioctl, &ioctl->prepared)) {
         ioctl->attempts = 0;
         return 1;
-    } else {
-        ioctl_log(ioctl->log, "The table of contents is not readable\n");
-        ioctl->attempts++;
     }
+
+    ioctl_log(ioctl->log, "The disc has no readable data\n");
+    ioctl->attempts++;
 
     return 0;
 }
@@ -616,7 +653,7 @@ publish_disc(ioctl_t *ioctl)
 static void
 verify_disc(ioctl_t *ioctl)
 {
-    const int ok = read_toc(ioctl, &ioctl->check);
+    const int ok = read_disc_data(ioctl, &ioctl->check);
 
     pthread_mutex_lock(&ioctl->mutex);
     if ((ioctl->state == STATE_READY) && !ioctl->closing &&
@@ -766,52 +803,28 @@ ioctl_get_raw_track_info(const void *local, int *num, uint8_t *rti)
     pthread_mutex_unlock(&ioctl->mutex);
 }
 
-/*
- * Send the command of a read. Both attempts together stay in the limit for one command.
- * Call with the command lock and without the mutex.
- */
-static cmd_status_t
-read_cd(ioctl_t *ioctl, const uint32_t lba, uint8_t *data)
-{
-    /* READ CD, 1 sector: all main data and the formatted Q data. */
-    const uint8_t  cdb[12] = { GPCMD_READ_CD, 0,
-                               (lba >> 24) & 0xff, (lba >> 16) & 0xff, (lba >> 8) & 0xff, lba & 0xff,
-                               0, 0, 1, 0xf8, 0x02, 0 };
-    const uint64_t start   = ioctl->drive.now(ioctl->drive.priv);
-    cmd_status_t   ret     = send_command(ioctl, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE,
-                                          ioctl_scsi_times.command, NULL);
-
-    if (ret == CMD_ATTENTION) {
-        /* This occurs after a reset. */
-        const uint64_t used = ioctl->drive.now(ioctl->drive.priv) - start;
-
-        if (((used + ioctl_scsi_times.second_try) <= ioctl_scsi_times.command) && !is_closing(ioctl))
-            ret = send_command(ioctl, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE,
-                               (uint32_t) (ioctl_scsi_times.command - used), NULL);
-    }
-
-    return ret;
-}
+/* One read of the guest, from begin_read() to end_read(). */
+typedef struct guest_read_t {
+    uint32_t generation;
+    int      media;
+    uint32_t last_block;
+    int      no_q;
+    uint64_t start;   /* Of the call. */
+    uint64_t command; /* Of the first command. */
+} guest_read_t;
 
 /*
- * Return 1 on success, -1 for a read error and 0 if there is no disc. The audio code of
- * the core continues after a -1 and stops after a 0.
+ * Wait until a command is possible. Return 1 with the command lock, and end_read() must
+ * follow. Otherwise return -1 for an error, or 0 if there is no disc.
  */
 static int
-ioctl_read_sector(const void *local, uint8_t *buffer, const uint32_t sector)
+begin_read(ioctl_t *ioctl, guest_read_t *read)
 {
-    ioctl_t              *ioctl    = (ioctl_t *) local;
-    const int             sub_only = (sector == SECTOR_CURRENT_POS);
-    const uint32_t        lba      = sub_only ? ioctl->dev->seek_pos : sector;
     const struct timespec deadline = make_deadline(ioctl_scsi_times.read_wait);
     int                   in_time  = 1;
     int                   ret      = 0;
-    _Alignas(16) uint8_t  data[READ_CD_SIZE];
 
-#ifdef ENABLE_IOCTL_LOG
-    const uint64_t start = ioctl->drive.now(ioctl->drive.priv);
-    uint64_t       begin = start;
-#endif
+    read->start = ioctl->drive.now(ioctl->drive.priv);
 
     pthread_mutex_lock(&ioctl->mutex);
     ioctl->active_reads++;
@@ -820,45 +833,247 @@ ioctl_read_sector(const void *local, uint8_t *buffer, const uint32_t sector)
     while ((ioctl->state == STATE_PUBLISHING) && !ioctl->closing && in_time)
         in_time = wait_until(ioctl, &deadline);
 
-    const uint32_t generation = ioctl->generation;
+    read->generation = ioctl->generation;
 
     if (!in_time)
         ret = -1;
     else if ((ioctl->state == STATE_READY) && !ioctl->closing) {
         if (!lock_for_read(ioctl, &deadline))
             ret = ioctl->closing ? 0 : -1;
-        else {
-            /* The disc can change during the wait and during the command. */
-            if (generation == ioctl->generation) {
-                pthread_mutex_unlock(&ioctl->mutex);
-#ifdef ENABLE_IOCTL_LOG
-                begin = ioctl->drive.now(ioctl->drive.priv);
-#endif
-                const cmd_status_t status = read_cd(ioctl, lba, data);
-
-                pthread_mutex_lock(&ioctl->mutex);
-                note_report(ioctl, status);
-                if (generation == ioctl->generation)
-                    ret = (status == CMD_OK) ? 1 : -1;
-            }
+        else if (read->generation == ioctl->generation)
+            ret = 1;
+        else
+            /* The disc changed during the wait. */
             unlock_command(ioctl);
-        }
     }
 
-#ifdef ENABLE_IOCTL_LOG
+    if (ret == 1) {
+        read->media      = ioctl->toc.media;
+        read->last_block = ioctl_toc_get_last_block(&ioctl->toc);
+        read->no_q       = ioctl->no_q;
+        read->command    = ioctl->drive.now(ioctl->drive.priv);
+    } else {
+        /* ioctl_close() can free the structure as soon as the mutex is released. */
+        ioctl_log(ioctl->log, "Read without a command: result %i\n", ret);
+        ioctl->active_reads--;
+        pthread_cond_broadcast(&ioctl->cond);
+    }
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
+}
+
+/*
+ * Send a command of a read, with the command lock. All commands of one read together stay
+ * in the limit for one command.
+ */
+static cmd_status_t
+read_command(ioctl_t *ioctl, const guest_read_t *read, const uint8_t *cdb, const int cdb_len,
+             uint8_t *data, const uint32_t len, const uint32_t min_len, ioctl_cmd_result_t *res)
+{
+    cmd_status_t ret = CMD_ERROR;
+
+    for (int i = 0; i < 2; i++) {
+        const uint64_t used = ioctl->drive.now(ioctl->drive.priv) - read->command;
+
+        if ((used > 0) && (((used + ioctl_scsi_times.second_try) > ioctl_scsi_times.command) || is_closing(ioctl)))
+            break;
+
+        ret = send_command(ioctl, cdb, cdb_len, data, len, min_len,
+                           (uint32_t) (ioctl_scsi_times.command - used), res);
+        /* This occurs after a reset. */
+        if (ret != CMD_ATTENTION)
+            break;
+    }
+
+    return ret;
+}
+
+/* Return 1 if the data is valid, -1 for an error and 0 if the disc is gone. */
+static int
+end_read(ioctl_t *ioctl, const guest_read_t *read, const cmd_status_t status, const uint32_t lba)
+{
+    int ret = 0;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    note_report(ioctl, status);
+    /* The disc can change during the command. */
+    if (read->generation == ioctl->generation) {
+        ret = (status == CMD_OK) ? 1 : -1;
+        if (read->no_q)
+            ioctl->no_q = 1;
+    }
+    unlock_command(ioctl);
+
     ioctl_log(ioctl->log, "Read LBA %u: result %i, waited %u ms, read %u ms\n", lba, ret,
-              (unsigned) (begin - start), (unsigned) (ioctl->drive.now(ioctl->drive.priv) - begin));
-#endif
+              (unsigned) (read->command - read->start),
+              (unsigned) (ioctl->drive.now(ioctl->drive.priv) - read->command));
 
     /* ioctl_close() can free the structure as soon as the mutex is released. */
     ioctl->active_reads--;
     pthread_cond_broadcast(&ioctl->cond);
     pthread_mutex_unlock(&ioctl->mutex);
 
+    return ret;
+}
+
+static void
+make_q(ioctl_t *ioctl, const uint32_t lba, uint8_t *q)
+{
+    pthread_mutex_lock(&ioctl->mutex);
+    ioctl_q_make(&ioctl->toc, (int32_t) lba, q);
+    pthread_mutex_unlock(&ioctl->mutex);
+}
+
+/* Read a raw CD sector and its Q data. */
+static cmd_status_t
+read_cd(ioctl_t *ioctl, guest_read_t *read, const uint32_t lba, uint8_t *data)
+{
+    static const uint8_t no_data[10] = { 0 };
+
+    /* READ CD, 1 sector: all main data and the formatted Q data. */
+    uint8_t            cdb[12] = { GPCMD_READ_CD, 0,
+                                   (lba >> 24) & 0xff, (lba >> 16) & 0xff, (lba >> 8) & 0xff, lba & 0xff,
+                                   0, 0, 1, 0xf8, 0x02, 0 };
+    uint8_t           *q       = &data[RAW_SECTOR_SIZE];
+    ioctl_cmd_result_t res     = { 0 };
+    cmd_status_t       ret     = CMD_UNSUPPORTED;
+
+    if (!read->no_q)
+        ret = read_command(ioctl, read, cdb, 12, data, READ_CD_SIZE, READ_CD_SIZE, &res);
+
+    /*
+     * Some drives refuse to read Q data. Do not do this after a read error, because it
+     * only makes the wait longer, or for an address outside the disc.
+     */
+    if ((ret == CMD_UNSUPPORTED) && (res.sense[12] != ASC_LBA_OUT_OF_RANGE)) {
+        cdb[10] = 0x00;
+        ret     = read_command(ioctl, read, cdb, 12, data, RAW_SECTOR_SIZE, RAW_SECTOR_SIZE, &res);
+        if (ret == CMD_OK)
+            read->no_q = 1;
+    }
+
+    if ((ret == CMD_OK) && (read->no_q || (memcmp(q, no_data, sizeof(no_data)) == 0)))
+        make_q(ioctl, lba, q);
+
+    return ret;
+}
+
+static cmd_status_t
+read_blocks(ioctl_t *ioctl, const guest_read_t *read, const uint32_t lba, const uint32_t num, uint8_t *data)
+{
+    const uint8_t cdb[12] = { GPCMD_READ_12, 0,
+                              (lba >> 24) & 0xff, (lba >> 16) & 0xff, (lba >> 8) & 0xff, lba & 0xff,
+                              0, 0, 0, num, 0, 0 };
+
+    return read_command(ioctl, read, cdb, 12, data, num * COOKED_SECTOR_SIZE, num * COOKED_SECTOR_SIZE, NULL);
+}
+
+/* Read a DVD sector, and add the parts of a raw CD sector that the core needs. */
+static cmd_status_t
+read_dvd(ioctl_t *ioctl, const guest_read_t *read, const uint32_t lba, uint8_t *data)
+{
+    cmd_status_t ret = CMD_ERROR;
+
+    /* Never use the data of a different disc. */
+    if (ioctl->ahead_generation != read->generation) {
+        ioctl->ahead_generation = read->generation;
+        ioctl->ahead_num        = 0;
+        ioctl->next_lba         = 0;
+        ioctl->single_end       = 0;
+    }
+
+    memset(data, 0x00, READ_CD_SIZE);
+
+    /* Only for the second sector of a sequence and later, so that other reads stay short. */
+    if (((lba - ioctl->ahead_lba) >= ioctl->ahead_num) && (lba == ioctl->next_lba) && (lba > 0) &&
+        (lba >= ioctl->single_end) && (lba < read->last_block)) {
+        const uint32_t left = read->last_block - lba + 1;
+        const uint32_t num  = (left < READ_AHEAD) ? left : READ_AHEAD;
+
+        ioctl->ahead_num = 0;
+        ret              = read_blocks(ioctl, read, lba, num, ioctl->ahead);
+        if (ret == CMD_OK) {
+            ioctl->ahead_lba = lba;
+            ioctl->ahead_num = num;
+        } else
+            ioctl->single_end = lba + num;
+    }
+
+    if ((lba - ioctl->ahead_lba) < ioctl->ahead_num) {
+        memcpy(&data[16], &ioctl->ahead[(lba - ioctl->ahead_lba) * COOKED_SECTOR_SIZE], COOKED_SECTOR_SIZE);
+        ret = CMD_OK;
+    } else if ((ret != CMD_DISC_CHANGED) && (ret != CMD_NO_DISC) && (ret != CMD_GONE))
+        /* Also if the error is in a different sector of the block. */
+        ret = read_blocks(ioctl, read, lba, 1, &data[16]);
+
+    ioctl->next_lba = lba + 1;
+
+    ioctl_make_header(data, lba);
+    make_q(ioctl, lba, &data[RAW_SECTOR_SIZE]);
+
+    return ret;
+}
+
+/*
+ * A drive cannot read the 2 seconds before the disc data. But the core reads the sector at
+ * the current position to get its Q data, and a guest can be there before the first playback.
+ */
+static void
+make_pause_sector(ioctl_t *ioctl, const uint32_t lba, uint8_t *data)
+{
+    uint8_t *q = &data[RAW_SECTOR_SIZE];
+
+    memset(data, 0x00, READ_CD_SIZE);
+    make_q(ioctl, lba, q);
+    /* A data track. An audio track has silence. */
+    if (q[0] & 0x40)
+        ioctl_make_header(data, lba);
+}
+
+/*
+ * Return 1 on success, 2 if the sector has no error detection data, -1 for a read error
+ * and 0 if there is no disc. The audio code of the core continues after a -1 and stops
+ * after a 0.
+ */
+static int
+ioctl_read_sector(const void *local, uint8_t *buffer, const uint32_t sector)
+{
+    ioctl_t             *ioctl    = (ioctl_t *) local;
+    const int            sub_only = (sector == SECTOR_CURRENT_POS);
+    const uint32_t       lba      = sub_only ? ioctl->dev->seek_pos : sector;
+    guest_read_t         read     = { 0 };
+    int                  built    = 0;
+    int                  ret      = begin_read(ioctl, &read);
+    _Alignas(16) uint8_t data[READ_CD_SIZE];
+
     if (ret > 0) {
-        if (!sub_only)
-            memcpy(buffer, data, RAW_SECTOR_SIZE);
+        cmd_status_t status = CMD_OK;
+
+        const int pause = (lba >= (uint32_t) -150);
+
+        built = (read.media != IOCTL_MEDIA_CD);
+
+        if (pause) {
+            make_pause_sector(ioctl, lba, data);
+            built = (data[RAW_SECTOR_SIZE] & 0x40) != 0;
+        } else if (sub_only && built)
+            make_q(ioctl, lba, &data[RAW_SECTOR_SIZE]);
+        else if (built)
+            status = read_dvd(ioctl, &read, lba, data);
+        else
+            status = read_cd(ioctl, &read, lba, data);
+
+        ret = end_read(ioctl, &read, status, lba);
+    }
+
+    if (ret > 0) {
         ioctl_q_expand(&buffer[RAW_SECTOR_SIZE], &data[RAW_SECTOR_SIZE]);
+        if (!sub_only) {
+            memcpy(buffer, data, RAW_SECTOR_SIZE);
+            if (built)
+                ret = 2;
+        }
     } else if (sub_only)
         memset(&buffer[RAW_SECTOR_SIZE], 0x00, SUBCHANNEL_SIZE);
     else
@@ -893,19 +1108,64 @@ ioctl_get_last_block(const void *local)
     return ret;
 }
 
+/*
+ * Return the length field of the structure, or the negative sense data. The core writes
+ * the length in the answer to the guest.
+ */
 static int
-ioctl_read_dvd_structure(UNUSED(const void *local), UNUSED(const uint8_t layer),
-                         UNUSED(const uint8_t format), UNUSED(uint8_t *buffer),
-                         UNUSED(uint32_t *info))
+ioctl_read_dvd_structure(const void *local, const uint8_t layer, const uint8_t format,
+                         uint8_t *buffer, uint32_t *info)
 {
-    /* Illegal request, incompatible medium: only CDs are supported. */
-    return -0x00053002;
+    ioctl_t             *ioctl   = (ioctl_t *) local;
+    const uint8_t        cdb[12] = { GPCMD_READ_DVD_STRUCTURE, 0, 0, 0, 0, 0, layer, format,
+                                     DVD_STRUCTURE_SIZE >> 8, DVD_STRUCTURE_SIZE & 0xff, 0, 0 };
+    guest_read_t         read    = { 0 };
+    ioctl_cmd_result_t   res     = { 0 };
+    int                  ret     = begin_read(ioctl, &read);
+    cmd_status_t         status  = CMD_ERROR;
+    _Alignas(16) uint8_t data[DVD_STRUCTURE_SIZE];
+
+    if ((ret > 0) && (read.media == IOCTL_MEDIA_CD)) {
+        (void) end_read(ioctl, &read, CMD_OK, 0);
+        return -((SENSE_ILLEGAL_REQUEST << 16) | (ASC_INCOMPATIBLE_FORMAT << 8));
+    }
+
+    if (ret > 0) {
+        status = read_command(ioctl, &read, cdb, 12, data, sizeof(data), 4, &res);
+        ret    = end_read(ioctl, &read, status, 0);
+    }
+
+    if (ret > 0) {
+        /* The length does not include its own 2 bytes. */
+        const uint32_t length = (uint32_t) ((data[0] << 8) | data[1]) + 2;
+        const uint32_t size   = (length < res.received) ? length : res.received;
+
+        if (size > 4) {
+            memcpy(buffer, data, size);
+            return (int) size - 2;
+        }
+    } else if (ret == 0)
+        return -((SENSE_NOT_READY << 16) | (ASC_MEDIUM_NOT_PRESENT << 8));
+    else if (res.sent && res.completed && (res.status != 0) && ((res.sense[2] & 0x0f) != 0)) {
+        if (info != NULL)
+            memcpy(info, &res.sense[3], 4);
+        return -(((res.sense[2] & 0x0f) << 16) | (res.sense[12] << 8) | res.sense[13]);
+    }
+
+    return -((SENSE_MEDIUM_ERROR << 16) | (ASC_UNRECOVERED_READ_ERROR << 8));
 }
 
 static int
-ioctl_is_dvd(UNUSED(const void *local))
+ioctl_is_dvd(const void *local)
 {
-    return 0;
+    ioctl_t *ioctl = (ioctl_t *) local;
+    int      ret;
+
+    pthread_mutex_lock(&ioctl->mutex);
+    ret = ioctl->toc.media;
+    pthread_mutex_unlock(&ioctl->mutex);
+
+    return ret;
 }
 
 static int
@@ -947,8 +1207,10 @@ ioctl_load(const void *local)
     ioctl_t *ioctl = (ioctl_t *) local;
 
     pthread_mutex_lock(&ioctl->mutex);
-    if (ioctl->state == STATE_PUBLISHING)
-        ioctl->toc = ioctl->prepared;
+    if (ioctl->state == STATE_PUBLISHING) {
+        ioctl->toc  = ioctl->prepared;
+        ioctl->no_q = 0;
+    }
     pthread_mutex_unlock(&ioctl->mutex);
 }
 

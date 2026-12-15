@@ -152,6 +152,8 @@ li { margin:4px 0; }
 <tr><td>Unreadable sectors</td><td>2.4 to 2.9 seconds each, with sense data 3/11/05. The sectors were 3011, 3014 and 3065, in the SafeDisc range. A good sector after them was read in 0.12 seconds.</td></tr>
 <tr><td>Unreadable sectors, read without Q data</td><td>Two reads reached the 6-second limit and stopped after 6.6 to 6.7 seconds. The next command then gave sense data 6/29/00 (reset).</td></tr>
 <tr><td>Audio speed</td><td>Single-sector reads: 467 sectors each second, with 9 of 1499 reads later than 13.3&nbsp;ms. Reads of 16 sectors: 765 sectors each second, but <strong>one read took 551&nbsp;ms</strong>. A second run gave almost the same result (568&nbsp;ms).</td></tr>
+<tr><td>DVD speed</td><td>With one sector in each command: 0.9&nbsp;MB/s in all areas of the disc. macOS reads the same disc at 7.2&nbsp;MB/s. In blocks of 8 sectors: 6.4 to 7.2&nbsp;MB/s. In blocks of 16, 32 or 64 sectors: 5.1 to 9.1&nbsp;MB/s. These three sizes have the same speed at the same position on the disc.</td></tr>
+<tr><td>Audio playback in the guest</td><td>34&nbsp;057 sectors of an audio CD, approximately 7.6 minutes, with single-sector reads and without an audio buffer. Windows 98 played the CD, also with skips and a pause. The core requests audio in blocks of 100&nbsp;ms. Half of the blocks took 16&nbsp;ms or less, and the slowest block took 85&nbsp;ms. Thus no block was late. The worker thread delayed a read by a maximum of 6&nbsp;ms. The user heard no gaps.<br>A second test played 11.2 minutes without skips. One block of approximately 6,300 was late: it took 188&nbsp;ms, because one read took 175&nbsp;ms. The user heard no gaps.</td></tr>
 <tr><td>Eject button</td><td>The drive reported the request but did not open. It opened after the unlock and eject commands.</td></tr>
 <tr><td>Disc change</td><td>The removal and the new disc were both detected. A new disc was ready approximately 9 seconds after the tray closed. macOS did not mount it or interfere.</td></tr>
 <tr><td>DVD</td><td>Size, disc type and structures were correct. 40 of 40 file system and end sectors were the same as with shared access. Three sectors in the content area were also read without error; their content was not compared.</td></tr>
@@ -245,13 +247,13 @@ extern void ioctl_get_drive_name(const char *path, char *name, size_t len);</cod
 <tr><td><code>get_track_info</code>, <code>get_track_type</code>, <code>has_audio</code>, <code>has_data</code></td><td>Use the active disc data. Support tracks 1 to 99. The end of a track is the start of the next track in the same session, or the lead-out of the session. <strong>Do not copy the Linux code:</strong> it excludes track 99, gives an incorrect end for track 98 if track 99 exists, and can use index &minus;1.</td></tr>
 <tr><td><code>get_last_block</code></td><td>The last readable LBA. CD: lead-out of the last session &minus; 1. Other discs: the value from READ CAPACITY (0x25), which is already the last LBA.</td></tr>
 <tr><td><code>read_sector</code></td><td>CD: READ CD (0xBE). Other discs: READ(12) (0xA8). See section 6.5.</td></tr>
-<tr><td><code>read_dvd_structure</code></td><td>READ DVD STRUCTURE (0xAD). Return the sense data on failure, the same as Linux.</td></tr>
+<tr><td><code>read_dvd_structure</code></td><td>READ DVD STRUCTURE (0xAD). On failure, return the sense data, the same as Linux. On success, return the length field of the structure (2050 for 2048 data bytes), because the core writes this value in the answer to the guest. <strong>Do not copy the Linux code for this:</strong> it returns 1. Never return 0, because the core then makes its own structure.</td></tr>
 <tr><td><code>is_empty</code></td><td>Return the stored state. Do not send a command.</td></tr>
 <tr><td><code>close</code></td><td>See section 6.6.</td></tr>
 <tr><td><code>activate</code></td><td>New optional operation, see section 6.6.</td></tr>
 <tr><td>All write operations, <code>get_mcn</code></td><td><code>NULL</code>, the same as Linux.</td></tr>
 </tbody></table></div>
-<div class="note"><strong>DVD size:</strong> do not calculate the DVD size from minutes, seconds and frames. The test drive reported 255:59:74 for a 7.84&nbsp;GB disc, which gives approximately 2.36&nbsp;GB. The Windows and Linux backends calculate the size this way, so they probably have this error. This was not tested on those systems and is not part of this change. Report it as a separate issue.</div>
+<div class="note"><strong>DVD size:</strong> do not calculate the DVD size from minutes, seconds and frames. The test drive reported 255:59:74 for a 7.84&nbsp;GB disc, which gives approximately 2.36&nbsp;GB. The Windows and Linux backends calculate the size this way, so they probably have this error. The Windows backend also calculates the read position of a DVD with 32 bits, which is not sufficient after 2&nbsp;GB. This was not tested on those systems and is not part of this change. Report these problems as separate issues, together with the length that <code>read_dvd_structure</code> returns on Linux.</div>
 
 <h3>6.5 Sector reads</h3>
 <pre><code>/* READ CD, n sectors: all main data + Q, 2368 bytes per sector. */
@@ -273,23 +275,34 @@ cdb[10] = 0x02;</code></pre>
 <p>The core always reads the Q data in this format. The Linux backend does this conversion only for CDs, so its DVD code is not a correct example.</p>
 <ol>
 <li>Use a separate buffer for the command, then convert the Q data.</li>
-<li>If the drive refuses the command (sense key 5), read again without Q data (<code>cdb[10] = 0</code>). If this is successful, remember it and do not request Q data again for this disc. Do not do this after a read error: it added a wait of 6 seconds in the test.</li>
+<li>If the drive refuses the command (sense key 5, but not 5/21, which is an address outside the disc), read again without Q data (<code>cdb[10] = 0</code>). If this is successful, remember it and do not request Q data again for this disc. Do not do this after a read error: it added a wait of 6 seconds in the test.</li>
 <li>If the drive gives no Q data, or for a DVD, make 12 bytes of Q data: control and address, track, index, relative time, zero, absolute time and CRC. Use BCD values. The CRC covers the first 10 bytes. It is CRC-16 with polynomial 0x1021 and start value 0, and its result is inverted. This was correct for 191 of the 192 samples in the test.</li>
 <li>Do not change Q data that comes from the drive, also if its CRC is incorrect. A real drive does the same.</li>
-<li>If the sector number is <code>0xFFFFFFFF</code>, read the sector at <code>dev-&gt;seek_pos</code>. Write only bytes 2352&ndash;2447 of the output.</li>
+<li>If the sector number is <code>0xFFFFFFFF</code>, read the sector at <code>dev-&gt;seek_pos</code>. Write only bytes 2352&ndash;2447 of the output. For a DVD, make the Q data without a command.</li>
+<li>For the 150 sectors before the disc data (LBA &minus;150 to &minus;1), do not send a command. A drive cannot read these sectors, but a CD player asks for this position before the first playback, and the core then reads the complete sector. Return made Q data with index 0, and silence for an audio track or an empty sector for a data track.</li>
 </ol>
 <div class="scroll"><table>
 <thead><tr><th>Result</th><th>Return</th><th>Reason</th></tr></thead>
 <tbody>
 <tr><td>Success</td><td>1</td><td>Normal result.</td></tr>
+<tr><td>Success, DVD sector</td><td>2</td><td>The backend made this raw sector, so it has no error detection data. With this value, the core adds the data when the guest needs it.</td></tr>
 <tr><td>Read error or time limit</td><td>&minus;1, with all 2448 bytes set to zero</td><td>The audio code accepts each nonzero value as success. Without the zero fill it would play old data.</td></tr>
 <tr><td>Sense key 6, code 28 (disc changed)</td><td>0</td><td>Leave the "Ready" state (section 6.6). Do not try again.</td></tr>
 <tr><td>Sense key 6, other codes</td><td>Send the command again one time</td><td>This occurs after a reset. Use only the time that remains (section 6.7).</td></tr>
 <tr><td>No disc (2/3A), or the drive is disconnected</td><td>0</td><td>Audio playback stops, and data reads fail.</td></tr>
 </tbody></table></div>
 
+<p><strong>Read-ahead for DVDs.</strong> The core requests one sector at a time. One command for each sector is slow (section 5), so use these rules for discs that are not CDs:</p>
+<ul>
+<li>If a read continues at the sector after the last read, read a block of 16 sectors in one command. Use this data for the next reads. Do not read after the last LBA.</li>
+<li>For all other reads, read one sector. Thus the read-ahead does not make random reads slower.</li>
+<li>If a block fails, read the requested sector again in a single command, in the time that remains. Read the other sectors of this block one at a time also. Thus a bad sector does not affect other sectors.</li>
+<li>Keep the generation number with the data. If the number is different, do not use the data.</li>
+</ul>
+<p>Do not use this for CDs. Their speed is sufficient (467 sectors each second, approximately 6 times the standard speed), and copy protection can need exact reads.</p>
+
 <h3>6.6 Worker thread, start and stop</h3>
-<p>One worker thread for each backend polls the drive, fills the audio buffer and reports changes to the core. It also runs when the drive is disconnected.</p>
+<p>One worker thread for each backend polls the drive and reports changes to the core. It also runs when the drive is disconnected.</p>
 <h4>Start</h4>
 <p>The core sets <code>dev-&gt;local</code> after <code>ioctl_open()</code> returns, and then sets the drive status. The worker must not call the core before this is complete. A check of <code>dev-&gt;local</code> from the worker is not safe. Thus:</p>
 <ol>
@@ -318,7 +331,7 @@ cdb[10] = 0x02;</code></pre>
 <p>If <code>ioctl_open()</code> reads the disc data successfully, the backend starts in "Ready". The core sets the first drive status itself.</p>
 <p><strong>To leave "Ready".</strong> Do these steps in this order:</p>
 <ol>
-<li>With the state lock: change the state, increase the generation number and clear the audio buffer. The thread that receives the report does this immediately. It does not wait for the worker.</li>
+<li>With the state lock: change the state and increase the generation number. The thread that receives the report does this immediately. It does not wait for the worker.</li>
 <li>The worker calls <code>cdrom_set_empty()</code>.</li>
 <li>While there is no disc, the worker calls <code>cdrom_set_empty()</code> again at each poll. This is necessary because the audio thread sets the status to "stopped" after a read returns 0, and can thus replace the "empty" status.</li>
 </ol>
@@ -331,7 +344,7 @@ cdb[10] = 0x02;</code></pre>
 <li>Check the generation number and the cancel flag again. If they did not change, change the state to "Ready" and wake the waiting reads. If they changed, the waiting reads return 0, the state becomes "No disc", and the worker calls <code>cdrom_set_empty()</code>. The new disc is then published separately.</li>
 </ol>
 <p>The guest receives its media change notification in step 4, because <code>cdrom_update_status()</code> calls <code>cdrom_insert()</code>. A guest read immediately after this waits for step 5 and does not fail.</p>
-<p><strong>Active commands.</strong> Each read and each buffer fill stores the generation number before its command. If the number is different after the command, discard the data. The read then returns 0.</p>
+<p><strong>Active commands.</strong> Each read stores the generation number before its command. If the number is different after the command, discard the data. The read then returns 0.</p>
 <h4>Repeated reports</h4>
 <p>One physical change can give more than one report. In the test, one inserted disc gave event code 2 and, 3&nbsp;ms later, sense 6/28. Use these rules, so that the guest gets one notification:</p>
 <div class="scroll"><table class="wrap">
@@ -354,29 +367,27 @@ cdb[10] = 0x02;</code></pre>
 </tbody></table></div>
 <p>The button opens the drive, but the drive stays selected in 86Box. The "Eject" item in the 86Box menu keeps its current function: it disconnects the drive.</p>
 
-<h3>6.7 Locks, time limits and audio buffer</h3>
+<h3>6.7 Locks, time limits and audio</h3>
 <h4>Locks</h4>
 <div class="scroll"><table>
 <thead><tr><th>Lock</th><th>Protects</th><th>Rule</th></tr></thead>
 <tbody>
 <tr><td>Command lock</td><td>The SCSI interface. One command at a time.</td><td>Hold it for one command only, not for a sequence.</td></tr>
-<tr><td>State lock</td><td>Audio buffer, disc data, disc state, flags and generation number.</td><td>Hold it only to copy or change data. <strong>Never hold it during a command.</strong></td></tr>
+<tr><td>State lock</td><td>Disc data, disc state, flags and generation number.</td><td>Hold it only to copy or change data. <strong>Never hold it during a command.</strong></td></tr>
 </tbody></table></div>
 <ul>
 <li>If both are necessary, take the command lock first.</li>
 <li>Do not hold a lock when you call the core.</li>
-<li>With one common lock, a slow read would stop the audio thread although its next sectors are already in the buffer.</li>
 <li>The core drive status has no lock of its own. The Linux poll thread has the same limitation. This change does not correct it.</li>
 </ul>
 <h4>Command priority</h4>
-<p>Only guest reads and the worker send commands. The audio thread never sends a command: it waits for the worker. The order is:</p>
+<p>Guest reads, the audio thread and the worker send commands. A read of the audio thread has the same priority as a guest read. The order is:</p>
 <ol>
 <li>A guest read. No worker command can start while a guest read waits.</li>
 <li>A poll that is more than 2 seconds late. It starts after the current guest read is complete.</li>
-<li>The audio buffer.</li>
 <li>A normal poll.</li>
 </ol>
-<p>Thus a guest read waits for a maximum of one worker command: the one that was active when the read started. The worker checks for waiting guest reads and for the cancel flag between all commands. This includes the two poll commands, the steps to publish a disc, and the single-sector reads after a failed block.</p>
+<p>Thus a guest read waits for a maximum of one worker command: the one that was active when the read started. If the guest reads data during audio playback, the two threads also wait for each other. The worker checks for waiting guest reads and for the cancel flag between all commands. This includes the two poll commands and the steps to publish a disc.</p>
 <h4>Time limits</h4>
 <p>Measure all times from the start of <code>read_sector()</code>:</p>
 <ul>
@@ -385,21 +396,10 @@ cdb[10] = 0x02;</code></pre>
 <li><strong>Total:</strong> less than 7 seconds without a wait, and less than 14 seconds with a wait. This is NFR-6.</li>
 </ul>
 <p>A read that waits in the "Publishing" state uses the same 14-second total. Do not use a shorter limit for worker commands, because a command that reaches its limit resets the drive.</p>
-<h4>Audio buffer</h4>
-<p>CD audio needs 75 sectors each second. One test read took 551&nbsp;ms, so a 16-sector buffer (213&nbsp;ms) is not sufficient.</p>
-<div class="scroll"><table>
-<thead><tr><th>Subject</th><th>Rule</th></tr></thead>
-<tbody>
-<tr><td>Size</td><td>150 sectors (2 seconds) ahead, and the last 16 sectors that were played.</td></tr>
-<tr><td>Fill</td><td>The worker reads blocks of 16 sectors. If a block fails, it reads the sectors one at a time. It marks a failed sector as "bad" and does not read it again.</td></tr>
-<tr><td>Start</td><td>An audio read (<code>dev-&gt;audio_read</code> is set) outside the buffer starts a new fill at that sector. The audio thread waits until one of these conditions is true: 75 sectors are ready, the end of the track area is reached, the first sector is bad, or 1 second passed and the first sector is ready. The maximum is 7 seconds. At the measured speed, 75 sectors take less than 0.2 seconds.</td></tr>
-<tr><td>Seek or skip</td><td>If the new sector is in the buffer, continue. If not, clear the buffer and do the "Start" rule.</td></tr>
-<tr><td>Empty buffer</td><td>The audio thread waits for the next sector, for a maximum of 7 seconds. During this wait the position does not change and no sector is lost.</td></tr>
-<tr><td>Bad sector, or 7 seconds passed</td><td>Return &minus;1 with 2448 zero bytes. The core then plays 1/75 second of silence and <strong>continues with the next sector</strong>. This is the intended behavior: a damaged sector does not stop the music. Do not change the core for this.</td></tr>
-<tr><td>No disc, or stop</td><td>Return 0. The core stops the playback.</td></tr>
-<tr><td>Other reads</td><td>A read of a sector that is in the buffer uses the buffer. This includes subchannel requests during playback. All other guest reads send their own command.</td></tr>
-<tr><td>End of fill</td><td>Stop the fill if there was no audio read for 2 seconds, or if the disc changes.</td></tr>
-</tbody></table></div>
+<h4>Audio</h4>
+<p>The audio thread of the core reads one sector at a time with <code>read_sector()</code>, the same as on Windows and Linux. CD audio needs 75 sectors each second, and the core requests blocks of 100&nbsp;ms.</p>
+<p><strong>There is no audio buffer.</strong> An earlier version of this document had a buffer of 2 seconds, because one read of 16 sectors took 551&nbsp;ms. The backend does not use reads of 16 sectors. With single-sector reads, the two measurements in section 5 showed one late block in approximately 19 minutes, and the user did not hear it. A buffer also makes seeks, disc changes and the stop sequence more complex. Thus it is not part of this change. Add it later if users report gaps in the audio (see section 11).</p>
+<p>If a sector is not readable, return &minus;1 with 2448 zero bytes. The core then plays 1/75 second of silence and <strong>continues with the next sector</strong>. This is the intended behavior: a damaged sector does not stop the music. Do not change the core for this.</p>
 
 <h3>6.8 User interface</h3>
 <ul>
@@ -415,7 +415,7 @@ cdb[10] = 0x02;</code></pre>
 <thead><tr><th>File</th><th>Change</th></tr></thead>
 <tbody>
 <tr><td><code>src/plat/cdrom_ioctl_mac.c</code></td><td><strong>New.</strong> macOS calls only: drive search, unmount, exclusive access, notifications and the function that sends one SCSI command.</td></tr>
-<tr><td><code>src/plat/cdrom_ioctl_scsi.c</code>, <code>src/include/86box/cdrom_ioctl_scsi.h</code></td><td><strong>New.</strong> <code>cdrom_ops_t</code>, worker thread, disc changes, time limits and audio buffer. It gets the SCSI command function and the clock as function pointers, so tests can replace them. It has no macOS calls.</td></tr>
+<tr><td><code>src/plat/cdrom_ioctl_scsi.c</code>, <code>src/include/86box/cdrom_ioctl_scsi.h</code></td><td><strong>New.</strong> <code>cdrom_ops_t</code>, worker thread, disc changes and time limits. It gets the SCSI command function and the clock as function pointers, so tests can replace them. It has no macOS calls.</td></tr>
 <tr><td><code>src/plat/cdrom_ioctl_toc.c</code>, <code>src/include/86box/cdrom_ioctl_toc.h</code></td><td><strong>New.</strong> Functions without macOS calls: table of contents, track search, Q data and identifier encoding. This makes unit tests possible on all platforms.</td></tr>
 <tr><td><code>src/plat/CMakeLists.txt</code></td><td>Use the new files for Darwin. Keep the stub for FreeBSD. Keep <code>floppy_ioctl_bsd.c</code> for both. Link IOKit, CoreFoundation and DiskArbitration on Darwin.</td></tr>
 <tr><td><code>src/include/86box/plat_cdrom_ioctl.h</code></td><td>Add the functions from section 6.2.</td></tr>
@@ -434,7 +434,7 @@ cdb[10] = 0x02;</code></pre>
 <tr><td>0. Proof</td><td>Complete, see section 5.1.</td><td>Completed on 2026-12-15.</td></tr>
 <tr><td>1. Data CD</td><td>Add the build change, the <code>activate</code> operation, drive search, exclusive access, the SCSI command function, table of contents and CD reads. Add unit tests with a simulated drive.</td><td>AC-2, AC-3 and AC-14 pass with a path in the configuration file.<br><strong>Status 2026-12-15:</strong> implemented. With Windows 98 and the mixed-mode CD, 718 of 718 files and the table of contents were correct, and the original SafeDisc game started. Not tested yet: a multi-session CD.</td></tr>
 <tr><td>2. Events</td><td>Add the worker thread, the two locks, disc changes, the eject button and the stop sequence.</td><td>AC-7 to AC-10, AC-15 and AC-17 pass.<br><strong>Status 2026-12-15:</strong> implemented. All these criteria passed with Windows 98 and the test drive. The guest got one notification for each inserted disc, also when the tray opened again during the disc start. A disconnection in 86Box took 2.0&nbsp;s during a read of a bad sector and 0.04&nbsp;s or less in the other cases. macOS mounted the disc again after approximately 3&nbsp;s. Only tested with the simulated drive: a disconnection while the connection is in progress, because the test drive connected too quickly, and a drive that has no event command.</td></tr>
-<tr><td>3. Audio and DVD</td><td>Add the audio buffer, the Q data fallback, DVD reads and DVD structures.</td><td>AC-4 to AC-6 pass.</td></tr>
+<tr><td>3. Audio and DVD</td><td>Add the Q data fallback, DVD reads with read-ahead, and DVD structures. Measure the audio playback.</td><td>AC-4 to AC-6 pass.<br><strong>Status 2026-12-15:</strong> implemented. AC-6 passed. A single-layer DVD (3.19&nbsp;GB) was the same as the data that macOS read, in all 1,559,696 sectors, at 7.2&nbsp;MB/s. On a dual-layer DVD (8.49&nbsp;GB), five regions were the same, and these included the layer change and the last 50,000 sectors. Windows 98 copied 17 and 49 files correctly, and these included a 2.8&nbsp;GB file and files at the end of the dual-layer disc. Windows 98 cannot show a disc size of more than 2&nbsp;GB, so the sizes were verified in the backend. AC-5 passed on 2026-12-16 without an audio buffer. An audio CD played for 11.2 minutes: 50,543 sectors, no failed reads, no missing sectors, and the listener heard no gaps. The usual time for a 100&nbsp;ms block was 16&nbsp;ms. One block, 12 seconds after the start, was late (188&nbsp;ms). AC-4 passed in an earlier audio test of 7.6 minutes, with a pause and skips. It was not repeated after the last change to the position data.</td></tr>
 <tr><td>4. Interface</td><td>Add the menu entries, the names, the messages and the history change.</td><td>AC-1, AC-11 and AC-16 pass.</td></tr>
 <tr><td>5. Completion</td><td>Do the full test plan. For Intel, see D-2. Prepare the pull request.</td><td>All criteria pass.</td></tr>
 </tbody></table></div>
@@ -469,14 +469,16 @@ cdb[10] = 0x02;</code></pre>
 <p>Tests with a simulated drive (<code>cdrom_ioctl_scsi_test.cpp</code>):</p>
 <ul>
 <li>Start: no call to the core before <code>activate</code>. Disconnected and access-denied backends are not <code>NULL</code>.</li>
-<li>Stop: during a slow command, during single-sector reads after a failed block, while the audio thread waits, and during an unmount that does not complete. In the last test, the callback comes after the backend is deleted.</li>
+<li>Stop: during a slow command, while a read waits, and during an unmount that does not complete. In the last test, the callback comes after the backend is deleted.</li>
 <li>Publishing: stop the worker between all steps while a different thread reads. No read returns new data with old disc data, and no read fails after the guest notification.</li>
-<li>Disc change: sense 6/28 received by a guest read, by a poll and by a buffer read. Each gives exactly one media change.</li>
+<li>Disc change: sense 6/28 received by a guest read and by a poll. Each gives exactly one media change.</li>
 <li>Repeated reports: event 2 then 6/28, 6/28 then event 2, 2/3A many times, event 3 then 2/3A, and event 2 after the disc is published. Each sequence for one inserted disc gives one media change. Two discs give two.</li>
-<li>A disc change or an eject request during an active read or buffer fill. The data is discarded.</li>
+<li>A disc change or an eject request during an active read. The data is discarded.</li>
 <li>The audio thread sets the status to "stopped" after a removal. The status becomes "empty" again at the next poll.</li>
 <li>Disc change while the disc data is read, and disc data that cannot be read.</li>
-<li>Audio: a 551&nbsp;ms command while the buffer has data must not delay the audio read. Also test start, skip, empty buffer and subchannel requests. A bad sector gives silence and the position continues. A start at a bad sector does not wait for 75 sectors.</li>
+<li>Q data: a drive that refuses Q data, a drive that returns only zeros, and the position before the disc data. There is no second attempt after a read error. Compare made Q data with Q data from a real drive.</li>
+<li>DVD: sector format, size, structures with their length and errors, and a change between a CD and a DVD.</li>
+<li>Read-ahead: the size of each command, the end of the disc, a bad sector in a block, and a different DVD with the same size. No read-ahead for CDs.</li>
 <li>Time limits: a second attempt after sense 6/29, refused Q data, and a wait for a worker command. A late poll must not start before a waiting guest read.</li>
 <li>Short transfers: sectors, table of contents, size and disc type. Also test each of the four success conditions separately.</li>
 </ul>
@@ -507,6 +509,7 @@ cdb[10] = 0x02;</code></pre>
 <tr><td>An official build with a Developer ID signature behaves differently from the ad hoc signed test app.</td><td>Low</td><td>The test app had the same runtime restrictions. Do AC-12 with a build from the project CI.</td></tr>
 <tr><td>A copy-protected game reads many unreadable sectors. At 2.4 seconds each, its start can still be slow.</td><td>Medium</td><td>AC-14 with an original game. The Linux backend and a real PC also need time for these sectors.</td></tr>
 <tr><td>A slow read blocks the emulator, the eject button or the shutdown.</td><td>Medium</td><td>The limits in section 6.7. No second attempt after a read error.</td></tr>
+<tr><td>CD audio has gaps on a slow drive, with a damaged disc, or when a game reads data at the same time.</td><td>Low</td><td>In 11.2 minutes of audio, the test drive had one late block (188&nbsp;ms for 100&nbsp;ms of audio), and the listener heard no gap. The sound output has some blocks in its queue, and these can hide a short delay. If users report gaps, add an audio buffer. The Windows and Linux backends also have no buffer.</td></tr>
 <tr><td>Other drives or USB adapters behave differently, for example for the eject button or Q data.</td><td>Medium</td><td>Test with two drive brands. Use TEST UNIT READY if the event command is not supported.</td></tr>
 <tr><td>Users do not expect the disc to disappear from Finder, or another app to stop using it.</td><td>Low</td><td>Describe this in the 86Box documentation and the release notes.</td></tr>
 <tr><td>86Box stops unexpectedly and the drive stays locked.</td><td>Medium</td><td>macOS is expected to release the access. AC-15 verifies this.</td></tr>

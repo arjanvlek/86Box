@@ -258,6 +258,77 @@ usbDrive()
     return id;
 }
 
+/* Compare with Q data that a real drive returned for this track. */
+TEST(IoctlQTest, MakesTheSameDataAsADrive)
+{
+    const uint8_t real[12] = { 0x21, 0x10, 0x01, 0x00, 0x12, 0x01, 0x00, 0x50, 0x15, 0x25, 0x50, 0x80 };
+    const uint8_t toc[]    = {
+        0, 46, 1, 1,
+        1, 0x14, 0, 0xa0, 0, 0, 0, 0, 1,  0,  0,
+        1, 0x12, 0, 0xa2, 0, 0, 0, 0, 66, 53, 3,
+        1, 0x14, 0, 9,    0, 0, 0, 0, 0,  2,  0,
+        1, 0x12, 0, 10,   0, 0, 0, 0, 50, 3,  24
+    };
+    ioctl_toc_t t;
+    uint8_t     q[12];
+
+    ASSERT_EQ(ioctl_toc_parse_full(&t, toc, sizeof(toc)), 1);
+    ioctl_q_make(&t, 226000, q);
+    EXPECT_EQ(std::memcmp(q, real, 12), 0);
+
+    /* The start of the lead-in area: track 9 is the first one, in the pause, 2 seconds to go. */
+    const uint8_t pause[10] = { 0x41, 0x09, 0x00, 0x00, 0x01, 0x74, 0x00, 0x00, 0x00, 0x00 };
+    ioctl_q_make(&t, -150, q);
+    EXPECT_EQ(std::memcmp(q, pause, 10), 0);
+
+    const uint8_t first[10] = { 0x41, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00 };
+    ioctl_q_make(&t, 0, q);
+    EXPECT_EQ(std::memcmp(q, first, 10), 0);
+}
+
+TEST(IoctlTocTest, MakesASingleTrack)
+{
+    ioctl_toc_t  t;
+    track_info_t ti;
+
+    EXPECT_EQ(ioctl_toc_make_single(&t, IOCTL_MEDIA_DVD, 0), 0);
+    EXPECT_EQ(t.num, 0);
+
+    ASSERT_EQ(ioctl_toc_make_single(&t, IOCTL_MEDIA_DVD, 9999), 1);
+    EXPECT_EQ(ioctl_toc_get_last_block(&t), 9999u);
+    ASSERT_EQ(ioctl_toc_get_track_info(&t, 1, 1, &ti), 1);
+    /* 10150 frames. */
+    EXPECT_EQ(ti.m, 2);
+    EXPECT_EQ(ti.s, 15);
+    EXPECT_EQ(ti.f, 25);
+
+    /* Larger than the fields of the table can hold: 7.84 GB, and the highest value. */
+    for (const uint32_t last : { 1151849u, 1151850u, 3829983u, 0xffffffffu }) {
+        ASSERT_EQ(ioctl_toc_make_single(&t, IOCTL_MEDIA_DVD, last), 1);
+        EXPECT_EQ(ioctl_toc_get_last_block(&t), last);
+        ASSERT_EQ(ioctl_toc_get_track_info(&t, 1, 1, &ti), 1);
+        EXPECT_EQ(ti.m, 255);
+        EXPECT_EQ(ti.s, 59);
+        EXPECT_EQ(ti.f, 74);
+    }
+
+    uint8_t q[12];
+    ioctl_q_make(&t, 3829983, q);
+    EXPECT_EQ(q[0], 0x41);
+    EXPECT_EQ(q[1], 0x01);
+}
+
+TEST(IoctlTocTest, FindsTheMediaType)
+{
+    const struct { int profile, media; } cases[] = {
+        { 0x0000, 0 }, { 0x0008, 0 }, { 0x000a, 0 }, { 0x000f, 0 }, { 0x0010, 1 }, { 0x002b, 1 },
+        { 0x002c, 0 }, { 0x0040, 3 }, { 0x0043, 3 }, { 0x0044, 0 }, { 0x0050, 2 }, { 0x005a, 2 },
+        { 0x005b, 0 }, { 0xffff, 0 }
+    };
+    for (const auto &c : cases)
+        EXPECT_EQ(ioctl_media_from_profile(c.profile), c.media) << c.profile;
+}
+
 TEST(IoctlIdTest, EncodesAndDecodes)
 {
     ioctl_drive_id_t id = usbDrive();
