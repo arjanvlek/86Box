@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CR: CD/DVD drive passthrough on macOS</title>
+<style>
+:root { --bg:#fff; --fg:#1d2329; --muted:#5a6570; --line:#d5dbe1; --soft:#f4f6f8; --accent:#0b5cad; --warn:#fff6dd; --warnline:#d9a514; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#15191d; --fg:#e3e7eb; --muted:#9ba6b1; --line:#353d45; --soft:#1e242a; --accent:#74b3f5; --warn:#2d2712; --warnline:#b88c17; }
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width:960px; margin:0 auto; padding:40px 24px 80px; }
+h1 { font-size:1.9rem; line-height:1.25; margin:0 0 8px; }
+h2 { font-size:1.35rem; margin:48px 0 12px; padding-top:16px; border-top:1px solid var(--line); }
+h3 { font-size:1.08rem; margin:28px 0 8px; }
+h4 { font-size:1rem; margin:20px 0 6px; }
+a { color:var(--accent); }
+.sub { color:var(--muted); margin:0 0 24px; }
+.scroll { overflow-x:auto; margin:14px 0; }
+table { border-collapse:collapse; width:100%; font-size:.93rem; }
+th, td { text-align:left; vertical-align:top; padding:8px 10px; border:1px solid var(--line); }
+th { background:var(--soft); }
+td:first-child { white-space:nowrap; }
+table.wrap td:first-child { white-space:normal; }
+code { font:.88em ui-monospace, Menlo, Consolas, monospace; background:var(--soft); padding:1px 4px; border-radius:3px; overflow-wrap:anywhere; }
+pre { background:var(--soft); border:1px solid var(--line); border-radius:6px; padding:14px; overflow-x:auto; line-height:1.45; }
+pre code { background:none; padding:0; overflow-wrap:normal; }
+.note { background:var(--warn); border:1px solid var(--warnline); border-radius:6px; padding:12px 16px; margin:18px 0; }
+nav ol { columns:2; padding-left:22px; }
+li { margin:4px 0; }
+@media (max-width:600px) { nav ol { columns:1; } }
+@media print { h2 { break-after:avoid; } tr, pre { break-inside:avoid; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Change request: CD/DVD drive passthrough on macOS</h1>
+<p class="sub">Project: 86Box &middot; Date: 2026-12-15 &middot; Baseline: <code>master</code> at <code>5aa011006</code> &middot; Status: proposed</p>
+
+<h2 id="summary" style="border-top:0;margin-top:0">1. Summary</h2>
+<p>86Box can connect an emulated CD/DVD drive to a real drive on Windows and Linux. It cannot do this on macOS. The macOS build uses a stub that always reports an empty drive, and the media menu has no host drive entry.</p>
+<p>This change adds a macOS backend and the related menu entry. The <a href="https://86box.net/2026/07/03/help-needed.html">86Box "help needed" post</a> of 2026-07-03 lists this feature as open work.</p>
+<p><strong>Proposed solution:</strong> take exclusive access to the drive through the macOS SCSITaskLib interface, and send standard SCSI commands to it. This is close to the Linux backend. The change needs no root access, no kernel extension and no third-party library. While 86Box uses the drive, macOS and other apps cannot use the disc.</p>
+<div class="note"><strong>Tested on hardware with small test programs.</strong> The selected read path works with one USB drive, one mixed-mode CD with copy protection, and one dual-layer DVD (section 5.1). 86Box itself does not contain this code yet. Section 5.1 also lists what is not tested.</div>
+
+<nav aria-label="Contents">
+<ol start="2">
+<li><a href="#current">Current situation</a></li>
+<li><a href="#scope">Scope</a></li>
+<li><a href="#requirements">Requirements</a></li>
+<li><a href="#constraints">macOS constraints</a></li>
+<li><a href="#design">Technical design</a></li>
+<li><a href="#files">Files to change</a></li>
+<li><a href="#plan">Implementation plan</a></li>
+<li><a href="#acceptance">Acceptance criteria</a></li>
+<li><a href="#tests">Test plan</a></li>
+<li><a href="#risks">Risks</a></li>
+<li><a href="#alternatives">Rejected alternatives</a></li>
+<li><a href="#decisions">Decisions</a></li>
+<li><a href="#submission">Upstream submission</a></li>
+<li><a href="#sources">Sources</a></li>
+</ol>
+</nav>
+
+<h2 id="current">2. Current situation</h2>
+<div class="scroll"><table>
+<thead><tr><th>Part</th><th>Current behavior on macOS</th><th>Location</th></tr></thead>
+<tbody>
+<tr><td>Build</td><td>Darwin and FreeBSD use <code>cdrom_ioctl_dummy.c</code>.</td><td><code>src/plat/CMakeLists.txt</code></td></tr>
+<tr><td>Backend</td><td><code>ioctl_is_empty()</code> always returns 1. <code>ioctl_read_sector()</code> always returns 0.</td><td><code>src/plat/cdrom_ioctl_dummy.c</code></td></tr>
+<tr><td>Menu</td><td>Host drives are listed only for Windows and Linux.</td><td><code>src/qt/qt_mediamenu.cpp</code>, lines 446&ndash;482</td></tr>
+<tr><td>Core</td><td>Paths that start with <code>ioctl://</code> already go to <code>ioctl_open()</code>. One small addition is necessary: an activation call (section 6.6).</td><td><code>src/cdrom/cdrom.c</code>, line 4205</td></tr>
+<tr><td>Configuration</td><td><code>ioctl://</code> paths are already loaded and saved without changes.</td><td><code>src/config.c</code>, lines 1702 and 4825</td></tr>
+</tbody></table></div>
+<p>The interface to implement is <code>cdrom_ops_t</code>. The Linux backend (<code>cdrom_ioctl_linux.c</code>) is the functional reference.</p>
+
+<h2 id="scope">3. Scope</h2>
+<h3>In scope</h3>
+<ul>
+<li>Read access to data, audio, mixed-mode and multi-session CDs.</li>
+<li>Read access to DVDs that are not copy-protected.</li>
+<li>CD audio playback through the 86Box sound output.</li>
+<li>Detection of disc insertion, disc removal and drive removal.</li>
+<li>Host drive entries in the Qt media menu.</li>
+<li>Intel and Apple silicon Macs, at the current minimum versions (macOS 10.13 for Qt 5, 10.15 for Qt 6).</li>
+</ul>
+<h3>Out of scope</h3>
+<ul>
+<li>Writing to discs.</li>
+<li>CSS authentication for protected DVD video. The existing backends do not have it.</li>
+<li>Physical ejection of the host disc by the guest. The Linux backend does not do this.</li>
+<li>FreeBSD support. FreeBSD continues to use the stub.</li>
+<li>A menu for the SDL interface. A path in the configuration file works there.</li>
+<li>Changes to the Windows and Linux backends.</li>
+</ul>
+<p>Blu-ray and HD DVD data reads use the same read path as DVD. They are best effort and are not an acceptance criterion.</p>
+
+<h2 id="requirements">4. Requirements</h2>
+<h3>Functional</h3>
+<div class="scroll"><table>
+<thead><tr><th>ID</th><th>Requirement</th></tr></thead>
+<tbody>
+<tr><td>FR-1</td><td>The media menu shows each optical drive that is connected when the menu is made, also when the drive is empty (see D-1).</td></tr>
+<tr><td>FR-2</td><td>The user can connect a host drive to an emulated CD/DVD drive.</td></tr>
+<tr><td>FR-3</td><td>The guest can read data sectors in raw (2352-byte) and cooked (2048-byte) form from a CD.</td></tr>
+<tr><td>FR-4</td><td>The guest gets the full table of contents, including all sessions. If the drive cannot supply the full format, the guest gets all tracks as one session.</td></tr>
+<tr><td>FR-5</td><td>The guest can play audio tracks and read the Q subchannel position.</td></tr>
+<tr><td>FR-6</td><td>The guest can read all sectors of an unprotected single-layer or dual-layer DVD.</td></tr>
+<tr><td>FR-7</td><td>The guest sees a media change when the user inserts or removes a disc. Exception: a replacement disc with an identical table of contents and capacity (see section 11).</td></tr>
+<tr><td>FR-8</td><td>The user can eject the disc with the button on the drive while 86Box uses the drive.</td></tr>
+<tr><td>FR-9</td><td>The selected drive stays in the configuration after a restart, also when the drive was empty or not connected.</td></tr>
+<tr><td>FR-10</td><td>The menu and the history show a readable drive name, not the internal identifier.</td></tr>
+<tr><td>FR-11</td><td>When the user disconnects the drive in 86Box or stops 86Box, macOS can use the disc again.</td></tr>
+<tr><td>FR-12</td><td>If another app refuses to release the disc, 86Box shows a clear message and does not force the disc to unmount.</td></tr>
+</tbody></table></div>
+<h3>Non-functional</h3>
+<div class="scroll"><table>
+<thead><tr><th>ID</th><th>Requirement</th></tr></thead>
+<tbody>
+<tr><td>NFR-1</td><td>86Box runs as a normal user. It does not ask for an administrator password.</td></tr>
+<tr><td>NFR-2</td><td>A read error or a removed drive does not stop or crash the emulator.</td></tr>
+<tr><td>NFR-3</td><td>CD audio plays without audible gaps on an undamaged disc.</td></tr>
+<tr><td>NFR-4</td><td>The code compiles without warnings and follows <code>.clang-format</code>.</td></tr>
+<tr><td>NFR-5</td><td>Windows, Linux and FreeBSD builds have the same behavior as before.</td></tr>
+<tr><td>NFR-6</td><td>A guest read of an unreadable sector gives an error in 7 seconds or less if no other command is active, and in 14 seconds or less in all conditions. Section 6.7 gives the calculation.</td></tr>
+<tr><td>NFR-7</td><td>To disconnect the drive or stop 86Box takes 7 seconds or less for this backend.</td></tr>
+</tbody></table></div>
+
+<h2 id="constraints">5. macOS constraints that control the design</h2>
+<p>A direct copy of the Linux backend will not work. These differences are the reason.</p>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Constraint</th><th>Effect on the design</th></tr></thead>
+<tbody>
+<tr><td><strong>An empty drive has no device file.</strong> macOS creates <code>/dev/diskN</code> when a disc is inserted, and the number can change each time.</td><td>Do not save <code>/dev/diskN</code>. Identify the drive itself through IOKit.</td></tr>
+<tr><td><strong>Normal disc reads retry for a long time.</strong> With the standard disk device, one unreadable sector blocked for 34 to 49 seconds.</td><td>Do not use the standard disk device. Send SCSI commands with a time limit.</td></tr>
+<tr><td><strong>SCSI commands need exclusive access.</strong> macOS refuses it while the disc is mounted.</td><td>Unmount the disc first, then take exclusive access. Release it when the drive is disconnected in 86Box.</td></tr>
+<tr><td><strong>The eject button only sends a request.</strong> With exclusive access, the tray stays closed until a program responds.</td><td>Poll for the request, then unlock the drive and send the eject command.</td></tr>
+<tr><td><strong>Some trays cannot be closed by software.</strong> Laptop-style trays must be pushed closed by hand.</td><td>Do not send a "close tray" command. Wait until the drive reports a disc.</td></tr>
+</tbody></table></div>
+
+<h3 id="results">5.1 Hardware test results (2026-12-15)</h3>
+<p>Test setup: macOS 27.2.1, one USB drive (reported as "DVD RW", revision QQ3N), the Midtown Madness CD (1 data track, 15 audio tracks, SafeDisc files present), and a dual-layer movie DVD (7.84&nbsp;GB). Small test programs did the tests as a normal user. 86Box was not used.</p>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Subject</th><th>Result with exclusive access</th></tr></thead>
+<tbody>
+<tr><td>Empty drive</td><td>The drive is visible in IOKit. It has no media object and no device file.</td></tr>
+<tr><td>Start</td><td>Unmount and exclusive access took approximately 1.2 seconds. Without the unmount, macOS refused the access (<code>0xE00002D5</code>).</td></tr>
+<tr><td>CD table of contents</td><td>Complete: 16 tracks and the correct lead-out.</td></tr>
+<tr><td>Unreadable sectors</td><td>2.4 to 2.9 seconds each, with sense data 3/11/05. The sectors were 3011, 3014 and 3065, in the SafeDisc range. A good sector after them was read in 0.12 seconds.</td></tr>
+<tr><td>Unreadable sectors, read without Q data</td><td>Two reads reached the 6-second limit and stopped after 6.6 to 6.7 seconds. The next command then gave sense data 6/29/00 (reset).</td></tr>
+<tr><td>Audio speed</td><td>Single-sector reads: 467 sectors each second, with 9 of 1499 reads later than 13.3&nbsp;ms. Reads of 16 sectors: 765 sectors each second, but <strong>one read took 551&nbsp;ms</strong>. A second run gave almost the same result (568&nbsp;ms).</td></tr>
+<tr><td>Eject button</td><td>The drive reported the request but did not open. It opened after the unlock and eject commands.</td></tr>
+<tr><td>Disc change</td><td>The removal and the new disc were both detected. A new disc was ready approximately 9 seconds after the tray closed. macOS did not mount it or interfere.</td></tr>
+<tr><td>DVD</td><td>Size, disc type and structures were correct. 40 of 40 file system and end sectors were the same as with shared access. Three sectors in the content area were also read without error; their content was not compared.</td></tr>
+<tr><td>DVD size in time format</td><td>The drive reported <strong>255:59:74</strong> as the lead-out of the 7.84&nbsp;GB disc. This value is not usable for the size.</td></tr>
+<tr><td>USB cable removed during a read</td><td>The active read failed after 0.22 seconds. The termination notification came at the same time. Later commands failed immediately, and nothing blocked. The release call returned <code>0x10000003</code>, because the drive was gone.</td></tr>
+<tr><td>USB cable connected again</td><td>The drive had a new registry entry ID but the same USB identifier. Exclusive access was successful immediately, before macOS mounted the disc. A correct read was complete 0.9 seconds after the drive was found.</td></tr>
+<tr><td>Disc in use by DVD Player</td><td>The normal unmount was successful, because DVD Player released the disc when macOS asked. The movie stopped.</td></tr>
+<tr><td>Signed app bundle</td><td>Exclusive access and all CD reads worked. The app used the hardened runtime and <code>entitlements.plist</code> from 86Box, and macOS started it, not the terminal. The signature was ad hoc, because no Developer ID certificate was available.</td></tr>
+<tr><td>Release</td><td>macOS mounted the disc again without a user action. DVD Player also started again.</td></tr>
+</tbody></table></div>
+<p>Shared access through <code>/dev/rdiskN</code> was also tested. Its data was correct: 11,559 sectors were the same as the files read by macOS, and Q data was correct in 192 of 192 samples. It is not used, because each unreadable sector blocked for 34 to 49 seconds.</p>
+<p>The names that the drive gave were not sufficient as an identifier: the product name was empty and there was no serial number. The USB device had a serial number.</p>
+<p><strong>Not tested:</strong> an original SafeDisc game in 86Box, multi-session CDs, computer sleep, an app with a Developer ID signature and notarization, Intel Macs, other drives, and an app that refuses to release the disc.</p>
+
+<h2 id="design">6. Technical design</h2>
+<p>The design uses exclusive access, as decided in D-3.</p>
+
+<h3>6.1 Drive identifier</h3>
+<p>Format for USB drives: <code>ioctl://optical/usb:&lt;vendor ID&gt;:&lt;product ID&gt;:&lt;serial&gt;:&lt;name&gt;</code><br>Format for other drives: <code>ioctl://optical/dev:&lt;vendor&gt;:&lt;product&gt;:&lt;serial&gt;:&lt;name&gt;</code></p>
+<p>The name is only for display. Do not use it to find the drive.</p>
+<ul>
+<li>For a USB drive, read <code>idVendor</code>, <code>idProduct</code> and <code>USB Serial Number</code> from the parent <code>IOUSBHostDevice</code>.</li>
+<li>For other drives, and for the name, read the values from the IOKit property <code>Device Characteristics</code> of the <code>IOCDBlockStorageDevice</code> service. DVD and Blu-ray drive classes inherit from this class.</li>
+<li>If the vendor and product names are both empty, use the name "CD/DVD".</li>
+<li>Remove spaces at the start and end. The USB serial number of the test drive had three spaces at the end. Percent-encode each part. A missing serial number gives an empty part.</li>
+<li>If two connected drives have the same identifier, add <code>#2</code>, <code>#3</code> and so on, in order of registry entry ID. This order can change after a reconnection. This is a known limitation.</li>
+<li>An unknown identifier, or a path such as <code>ioctl:///dev/sr0</code> from a Linux configuration, gives an empty drive. It does not cause an error.</li>
+</ul>
+
+<h3>6.2 New macOS functions</h3>
+<p>Add this to <code>plat_cdrom_ioctl.h</code>, inside <code>#ifdef __APPLE__</code>. The Qt code then does not need IOKit.</p>
+<pre><code>typedef struct ioctl_host_drive_t {
+    char path[1024]; /* ioctl://optical/... */
+    char name[256];  /* Vendor and product, for display */
+} ioctl_host_drive_t;
+
+/* Returns the number of drives written to the list. */
+extern int  ioctl_get_host_drives(ioctl_host_drive_t *drives, int max);
+
+/* Decodes the display name. Works when the drive is not connected. */
+extern void ioctl_get_drive_name(const char *path, char *name, size_t len);</code></pre>
+
+<h3>6.3 Connection and release</h3>
+<ol>
+<li>Find the drive with the identifier from section 6.1.</li>
+<li>If a disc is present, unmount all its volumes with <code>DADiskUnmount()</code> and <code>kDADiskUnmountOptionWhole</code>. Do not use the "force" option. Wait for a maximum of 10 seconds.</li>
+<li>Get <code>MMCDeviceInterface</code> and <code>SCSITaskDeviceInterface</code>, then call <code>ObtainExclusiveAccess()</code>.</li>
+<li>Read the disc data (section 6.4).</li>
+</ol>
+<p><code>ioctl_open()</code> returns <code>NULL</code> only if there is not sufficient memory. In all other conditions it returns a valid backend, which can be empty. This is important: if it returns <code>NULL</code>, <code>cdrom_load()</code> deletes the saved path.</p>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Result</th><th>Backend state</th><th>Message</th><th>Next attempt</th></tr></thead>
+<tbody>
+<tr><td>Success</td><td>Connected</td><td>None</td><td>Not applicable</td></tr>
+<tr><td>Drive not found, or removed during the steps</td><td>Disconnected</td><td>None</td><td>Automatic, when the drive is connected</td></tr>
+<tr><td>Unmount refused, or <code>kIOReturnBusy</code> or <code>kIOReturnExclusiveAccess</code></td><td>Access denied</td><td>"In use by another application"</td><td>When the user selects the drive again or restarts the machine, or when the drive is connected again</td></tr>
+<tr><td>Unmount not complete after 10 seconds, or a different error</td><td>Access denied</td><td>"Cannot open the drive". Write the error code to the log.</td><td>Same as above</td></tr>
+</tbody></table></div>
+<p>Some apps release the disc when macOS asks. DVD Player did this in the test, and its movie stopped. 86Box cannot see this before it occurs. In the "access denied" state, do not try again automatically, because this could unmount a disc that the user wants to use.</p>
+<p><strong>Unmount callback.</strong> Use a DiskArbitration session on a private serial dispatch queue. The wait limit does not cancel the request, so the callback can come later:</p>
+<ul>
+<li>Put the callback data in a separate memory block with a reference count. The caller and the callback each hold one reference. The callback must not use the backend.</li>
+<li>If the callback comes after the wait limit and the unmount was successful, mount the disc again with <code>DADiskMount()</code>. Do not take the drive.</li>
+<li>If the unmount is successful but exclusive access fails, also mount the disc again.</li>
+<li>A refusal can also come after some volumes of the disc are unmounted. In the phase 1 test, the audio volume was gone although the data volume was in use. Thus also mount the disc again after a refusal.</li>
+<li><code>kDAReturnNotMounted</code> is not an error. Continue with step 3.</li>
+</ul>
+<p><strong>Cancellation.</strong> The first connection runs in <code>ioctl_open()</code>, so <code>close</code> cannot occur at the same time. A later connection runs in the worker thread, and <code>close</code> must be able to stop it:</p>
+<ul>
+<li>The worker waits for the unmount result <em>or</em> the cancel flag, not only for the result.</li>
+<li>If the cancel flag is set, the worker releases its reference to the callback data and stops immediately. The callback then does the cleanup. It uses the rule for a late callback.</li>
+<li>Check the cancel flag before and after each step. If it is set after exclusive access was successful, release the access.</li>
+</ul>
+<p>Release the interfaces in the opposite order, also after a partial failure. After <code>ReleaseExclusiveAccess()</code>, macOS mounts the disc again. It can also start an app for the disc, as DVD Player did in the test.</p>
+
+<h3>6.4 Backend operations</h3>
+<p>Use one function for all SCSI commands. It sets a limit of 6 seconds and returns a result, the sense data and the number of bytes received. A command is successful only if all these conditions are true:</p>
+<ul>
+<li><code>ExecuteTaskSync()</code> returns <code>kIOReturnSuccess</code>.</li>
+<li>The service response is <code>kSCSIServiceResponse_TASK_COMPLETE</code>.</li>
+<li>The task status is <code>kSCSITaskStatus_GOOD</code>.</li>
+<li>The number of bytes is correct. Sector reads: exactly the requested number. Disc data: at least the header, and all fields that are used.</li>
+</ul>
+<p>Clear the buffer before each command. In the test, failed reads reported 1 received byte, so the nominal buffer length is not reliable. For a table of contents, use the smaller value of the length in the header and the received bytes. If the descriptors are not a multiple of 11 bytes (format 2) or 8 bytes (format 0), or the list is not complete, the read failed.</p>
+<div class="scroll"><table>
+<thead><tr><th>Operation</th><th>macOS implementation</th></tr></thead>
+<tbody>
+<tr><td><code>load</code></td><td>Make the prepared disc data active (section 6.6). Do not send a command. This step cannot fail.</td></tr>
+<tr><td><code>is_dvd</code></td><td>Use the current profile from GET CONFIGURATION (0x46): <code>0x10</code>&ndash;<code>0x2B</code> = 1, <code>0x50</code>&ndash;<code>0x5A</code> = 2, <code>0x40</code>&ndash;<code>0x43</code> = 3, other values = 0.</td></tr>
+<tr><td><code>get_raw_track_info</code></td><td>CD: READ TOC (0x43) with format 2. If it fails, use format 0 and report all tracks as session 1, because format 0 has no session numbers. Write this to the log. Other discs: make one data track.</td></tr>
+<tr><td><code>get_track_info</code>, <code>get_track_type</code>, <code>has_audio</code>, <code>has_data</code></td><td>Use the active disc data. Support tracks 1 to 99. The end of a track is the start of the next track in the same session, or the lead-out of the session. <strong>Do not copy the Linux code:</strong> it excludes track 99, gives an incorrect end for track 98 if track 99 exists, and can use index &minus;1.</td></tr>
+<tr><td><code>get_last_block</code></td><td>The last readable LBA. CD: lead-out of the last session &minus; 1. Other discs: the value from READ CAPACITY (0x25), which is already the last LBA.</td></tr>
+<tr><td><code>read_sector</code></td><td>CD: READ CD (0xBE). Other discs: READ(12) (0xA8). See section 6.5.</td></tr>
+<tr><td><code>read_dvd_structure</code></td><td>READ DVD STRUCTURE (0xAD). Return the sense data on failure, the same as Linux.</td></tr>
+<tr><td><code>is_empty</code></td><td>Return the stored state. Do not send a command.</td></tr>
+<tr><td><code>close</code></td><td>See section 6.6.</td></tr>
+<tr><td><code>activate</code></td><td>New optional operation, see section 6.6.</td></tr>
+<tr><td>All write operations, <code>get_mcn</code></td><td><code>NULL</code>, the same as Linux.</td></tr>
+</tbody></table></div>
+<div class="note"><strong>DVD size:</strong> do not calculate the DVD size from minutes, seconds and frames. The test drive reported 255:59:74 for a 7.84&nbsp;GB disc, which gives approximately 2.36&nbsp;GB. The Windows and Linux backends calculate the size this way, so they probably have this error. This was not tested on those systems and is not part of this change. Report it as a separate issue.</div>
+
+<h3>6.5 Sector reads</h3>
+<pre><code>/* READ CD, n sectors: all main data + Q, 2368 bytes per sector. */
+cdb[0]  = 0xbe;
+cdb[2]  = (lba &gt;&gt; 24) &amp; 0xff;
+cdb[3]  = (lba &gt;&gt; 16) &amp; 0xff;
+cdb[4]  = (lba &gt;&gt; 8) &amp; 0xff;
+cdb[5]  = lba &amp; 0xff;
+cdb[8]  = n;
+cdb[9]  = 0xf8;
+cdb[10] = 0x02;</code></pre>
+<p><strong>Output.</strong> All successful reads fill the full 2448 bytes, for CDs and for DVDs:</p>
+<div class="scroll"><table>
+<thead><tr><th>Bytes</th><th>Content</th></tr></thead>
+<tbody>
+<tr><td>0&ndash;2351</td><td>Main data. For a DVD: sync bytes, header, mode 1, 2048 data bytes, and zeros.</td></tr>
+<tr><td>2352&ndash;2447</td><td>96 bytes, one for each Q bit, most significant bit first. Bit 6 is the Q bit. All other bits are zero.</td></tr>
+</tbody></table></div>
+<p>The core always reads the Q data in this format. The Linux backend does this conversion only for CDs, so its DVD code is not a correct example.</p>
+<ol>
+<li>Use a separate buffer for the command, then convert the Q data.</li>
+<li>If the drive refuses the command (sense key 5), read again without Q data (<code>cdb[10] = 0</code>). If this is successful, remember it and do not request Q data again for this disc. Do not do this after a read error: it added a wait of 6 seconds in the test.</li>
+<li>If the drive gives no Q data, or for a DVD, make 12 bytes of Q data: control and address, track, index, relative time, zero, absolute time and CRC. Use BCD values. The CRC covers the first 10 bytes. It is CRC-16 with polynomial 0x1021 and start value 0, and its result is inverted. This was correct for 191 of the 192 samples in the test.</li>
+<li>Do not change Q data that comes from the drive, also if its CRC is incorrect. A real drive does the same.</li>
+<li>If the sector number is <code>0xFFFFFFFF</code>, read the sector at <code>dev-&gt;seek_pos</code>. Write only bytes 2352&ndash;2447 of the output.</li>
+</ol>
+<div class="scroll"><table>
+<thead><tr><th>Result</th><th>Return</th><th>Reason</th></tr></thead>
+<tbody>
+<tr><td>Success</td><td>1</td><td>Normal result.</td></tr>
+<tr><td>Read error or time limit</td><td>&minus;1, with all 2448 bytes set to zero</td><td>The audio code accepts each nonzero value as success. Without the zero fill it would play old data.</td></tr>
+<tr><td>Sense key 6, code 28 (disc changed)</td><td>0</td><td>Leave the "Ready" state (section 6.6). Do not try again.</td></tr>
+<tr><td>Sense key 6, other codes</td><td>Send the command again one time</td><td>This occurs after a reset. Use only the time that remains (section 6.7).</td></tr>
+<tr><td>No disc (2/3A), or the drive is disconnected</td><td>0</td><td>Audio playback stops, and data reads fail.</td></tr>
+</tbody></table></div>
+
+<h3>6.6 Worker thread, start and stop</h3>
+<p>One worker thread for each backend polls the drive, fills the audio buffer and reports changes to the core. It also runs when the drive is disconnected.</p>
+<h4>Start</h4>
+<p>The core sets <code>dev-&gt;local</code> after <code>ioctl_open()</code> returns, and then sets the drive status. The worker must not call the core before this is complete. A check of <code>dev-&gt;local</code> from the worker is not safe. Thus:</p>
+<ol>
+<li>Add an optional operation <code>activate(void *local)</code> at the end of <code>cdrom_ops_t</code>. All other backends have <code>NULL</code> there and do not change.</li>
+<li><code>cdrom_load()</code> calls it as its last step, if <code>dev-&gt;local</code> is not <code>NULL</code>.</li>
+<li><code>ioctl_open()</code> does not start the worker. <code>activate</code> starts it and registers the IOKit notifications.</li>
+</ol>
+<h4>Stop</h4>
+<ol>
+<li><code>close</code> sets a cancel flag and wakes the worker. The worker checks the flag before each command, before each connection step and before each call to the core. Each wait in the worker also ends when the flag is set.</li>
+<li>Remove the IOKit notifications. Use <code>dispatch_sync_f()</code> on their queue to wait for active callbacks. A callback only sets a flag and wakes the worker. It does not call the core.</li>
+<li>Join the worker. Then release the interfaces and the memory.</li>
+</ol>
+<p>During the join, <code>dev-&gt;ops</code> and <code>dev-&gt;local</code> are still valid, because <code>cdrom_unload()</code> clears them after <code>close</code>. Audio reads must also stop first: <code>close</code> makes waiting reads return 0 and waits until no read is active.</p>
+<h4>Disc states</h4>
+<p>Only the worker can change the state, with one exception: each thread that receives a change report can leave "Ready". Each state has one rule for reads:</p>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>State</th><th>Reads</th><th>Next state</th></tr></thead>
+<tbody>
+<tr><td>Disconnected, or access denied</td><td>Return 0</td><td>"No disc", after a successful connection</td></tr>
+<tr><td>No disc</td><td>Return 0</td><td>"Preparing", when the drive has a disc that is ready</td></tr>
+<tr><td>Preparing</td><td>Return 0</td><td>"Publishing", when the disc data is complete and checked</td></tr>
+<tr><td>Publishing</td><td>Wait. Do not read and do not fail.</td><td>"Ready", when <code>cdrom_update_status()</code> is complete</td></tr>
+<tr><td>Ready</td><td>Permitted</td><td>"No disc", after a change, a removal or an eject request</td></tr>
+</tbody></table></div>
+<p>If <code>ioctl_open()</code> reads the disc data successfully, the backend starts in "Ready". The core sets the first drive status itself.</p>
+<p><strong>To leave "Ready".</strong> Do these steps in this order:</p>
+<ol>
+<li>With the state lock: change the state, increase the generation number and clear the audio buffer. The thread that receives the report does this immediately. It does not wait for the worker.</li>
+<li>The worker calls <code>cdrom_set_empty()</code>.</li>
+<li>While there is no disc, the worker calls <code>cdrom_set_empty()</code> again at each poll. This is necessary because the audio thread sets the status to "stopped" after a read returns 0, and can thus replace the "empty" status.</li>
+</ol>
+<p><strong>To publish a disc.</strong> Do these steps in this order:</p>
+<ol>
+<li>Remove old reports: send GET EVENT STATUS NOTIFICATION until it has no event (maximum 8 times), and TEST UNIT READY until it is successful.</li>
+<li>Read the disc data into a separate "prepared" copy.</li>
+<li>Do step 1 again. If there is a new report, or the generation number changed, start again at the next poll.</li>
+<li>Change the state to "Publishing". Call <code>cdrom_update_status()</code>. It calls <code>load</code>, which makes the prepared copy active. It sends no commands and cannot fail.</li>
+<li>Check the generation number and the cancel flag again. If they did not change, change the state to "Ready" and wake the waiting reads. If they changed, the waiting reads return 0, the state becomes "No disc", and the worker calls <code>cdrom_set_empty()</code>. The new disc is then published separately.</li>
+</ol>
+<p>The guest receives its media change notification in step 4, because <code>cdrom_update_status()</code> calls <code>cdrom_insert()</code>. A guest read immediately after this waits for step 5 and does not fail.</p>
+<p><strong>Active commands.</strong> Each read and each buffer fill stores the generation number before its command. If the number is different after the command, discard the data. The read then returns 0.</p>
+<h4>Repeated reports</h4>
+<p>One physical change can give more than one report. In the test, one inserted disc gave event code 2 and, 3&nbsp;ms later, sense 6/28. Use these rules, so that the guest gets one notification:</p>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Report</th><th>In "Ready"</th><th>In all other states</th></tr></thead>
+<tbody>
+<tr><td>Sense 6/28</td><td>A change. Leave "Ready".</td><td>Increase the generation number. Do not call the core.</td></tr>
+<tr><td>Sense 2/3A, or a disconnection</td><td>A removal. Leave "Ready".</td><td>Go to "No disc" or "Disconnected". If the state was "Publishing", also do the steps to leave "Ready".</td></tr>
+<tr><td>Event code 2 or 3</td><td>Not sufficient alone. Send TEST UNIT READY. If it gives 6/28 or 2/3A, use that rule. If it is successful, read the table of contents and the size again. If they are the same, ignore the event (known limitation, see section 11). If not, leave "Ready".</td><td>Increase the generation number. Do not call the core.</td></tr>
+</tbody></table></div>
+<h4>Events</h4>
+<p>The poll interval is 500&nbsp;ms. Use GET EVENT STATUS NOTIFICATION (0x4A, media class) and TEST UNIT READY. Section 6.7 gives the priority of the poll.</p>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Event</th><th>Action</th></tr></thead>
+<tbody>
+<tr><td>Eject request (code 1)</td><td>Do the steps to leave "Ready" first. Then immediately send PREVENT ALLOW MEDIUM REMOVAL (0x1E, allow) and START STOP UNIT (0x1B, eject). If the eject fails, the disc is published again.</td></tr>
+<tr><td>Disc removed or changed</td><td>See "Repeated reports".</td></tr>
+<tr><td>Drive not ready (sense 2/04)</td><td>Wait. The disc is starting. This took approximately 8 seconds in the test.</td></tr>
+<tr><td>Drive disconnected</td><td>Use an IOKit termination notification. Release the interfaces and ignore errors from the release calls. Do the steps to leave "Ready".</td></tr>
+<tr><td>Drive connected again</td><td>Use an IOKit matching notification and the identifier. Take exclusive access immediately, without an unmount. If this fails, do the steps in section 6.3. Do not compare registry entry IDs, because they change.</td></tr>
+</tbody></table></div>
+<p>The button opens the drive, but the drive stays selected in 86Box. The "Eject" item in the 86Box menu keeps its current function: it disconnects the drive.</p>
+
+<h3>6.7 Locks, time limits and audio buffer</h3>
+<h4>Locks</h4>
+<div class="scroll"><table>
+<thead><tr><th>Lock</th><th>Protects</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><td>Command lock</td><td>The SCSI interface. One command at a time.</td><td>Hold it for one command only, not for a sequence.</td></tr>
+<tr><td>State lock</td><td>Audio buffer, disc data, disc state, flags and generation number.</td><td>Hold it only to copy or change data. <strong>Never hold it during a command.</strong></td></tr>
+</tbody></table></div>
+<ul>
+<li>If both are necessary, take the command lock first.</li>
+<li>Do not hold a lock when you call the core.</li>
+<li>With one common lock, a slow read would stop the audio thread although its next sectors are already in the buffer.</li>
+<li>The core drive status has no lock of its own. The Linux poll thread has the same limitation. This change does not correct it.</li>
+</ul>
+<h4>Command priority</h4>
+<p>Only guest reads and the worker send commands. The audio thread never sends a command: it waits for the worker. The order is:</p>
+<ol>
+<li>A guest read. No worker command can start while a guest read waits.</li>
+<li>A poll that is more than 2 seconds late. It starts after the current guest read is complete.</li>
+<li>The audio buffer.</li>
+<li>A normal poll.</li>
+</ol>
+<p>Thus a guest read waits for a maximum of one worker command: the one that was active when the read started. The worker checks for waiting guest reads and for the cancel flag between all commands. This includes the two poll commands, the steps to publish a disc, and the single-sector reads after a failed block.</p>
+<h4>Time limits</h4>
+<p>Measure all times from the start of <code>read_sector()</code>:</p>
+<ul>
+<li><strong>Wait for the command lock:</strong> maximum 7 seconds. This is the 6-second command limit plus the time that macOS needs to stop a command (up to 0.75 seconds in the test). If the lock is not available after that, return &minus;1.</li>
+<li><strong>Own commands:</strong> maximum 6 seconds in total, including a second attempt. A second attempt gets only the time that remains. If less than 1 second remains, return &minus;1.</li>
+<li><strong>Total:</strong> less than 7 seconds without a wait, and less than 14 seconds with a wait. This is NFR-6.</li>
+</ul>
+<p>A read that waits in the "Publishing" state uses the same 14-second total. Do not use a shorter limit for worker commands, because a command that reaches its limit resets the drive.</p>
+<h4>Audio buffer</h4>
+<p>CD audio needs 75 sectors each second. One test read took 551&nbsp;ms, so a 16-sector buffer (213&nbsp;ms) is not sufficient.</p>
+<div class="scroll"><table>
+<thead><tr><th>Subject</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><td>Size</td><td>150 sectors (2 seconds) ahead, and the last 16 sectors that were played.</td></tr>
+<tr><td>Fill</td><td>The worker reads blocks of 16 sectors. If a block fails, it reads the sectors one at a time. It marks a failed sector as "bad" and does not read it again.</td></tr>
+<tr><td>Start</td><td>An audio read (<code>dev-&gt;audio_read</code> is set) outside the buffer starts a new fill at that sector. The audio thread waits until one of these conditions is true: 75 sectors are ready, the end of the track area is reached, the first sector is bad, or 1 second passed and the first sector is ready. The maximum is 7 seconds. At the measured speed, 75 sectors take less than 0.2 seconds.</td></tr>
+<tr><td>Seek or skip</td><td>If the new sector is in the buffer, continue. If not, clear the buffer and do the "Start" rule.</td></tr>
+<tr><td>Empty buffer</td><td>The audio thread waits for the next sector, for a maximum of 7 seconds. During this wait the position does not change and no sector is lost.</td></tr>
+<tr><td>Bad sector, or 7 seconds passed</td><td>Return &minus;1 with 2448 zero bytes. The core then plays 1/75 second of silence and <strong>continues with the next sector</strong>. This is the intended behavior: a damaged sector does not stop the music. Do not change the core for this.</td></tr>
+<tr><td>No disc, or stop</td><td>Return 0. The core stops the playback.</td></tr>
+<tr><td>Other reads</td><td>A read of a sector that is in the buffer uses the buffer. This includes subchannel requests during playback. All other guest reads send their own command.</td></tr>
+<tr><td>End of fill</td><td>Stop the fill if there was no audio read for 2 seconds, or if the disc changes.</td></tr>
+</tbody></table></div>
+
+<h3>6.8 User interface</h3>
+<ul>
+<li>Add a <code>Q_OS_MACOS</code> block that lists the result of <code>ioctl_get_host_drives()</code>. The action must call <code>cdromMount(i, fullPath)</code>. Do not use the version with <code>dir = 2</code>, as Windows and Linux do, because it adds <code>ioctl://</code> a second time. Use the existing text "&amp;Host CD/DVD Drive (%1)", so this entry needs no new translation.</li>
+<li>Use <code>ioctl_get_drive_name()</code> in the two places that show the current drive and the history (near lines 1209 and 1405).</li>
+<li>In <code>qt_mediahistorymanager.cpp</code>, keep all <code>ioctl://optical/</code> entries. The current macOS code calls <code>stat()</code> on the path and would delete them.</li>
+<li>Add two translatable messages: "The drive is in use by another application. Close it and select the drive again." and "The drive cannot be opened. See the log for more information."</li>
+<li>The menu is made at startup, as on Windows and Linux. A drive that is connected later is not shown until the menu is made again. See decision D-1.</li>
+</ul>
+
+<h2 id="files">7. Files to change</h2>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>File</th><th>Change</th></tr></thead>
+<tbody>
+<tr><td><code>src/plat/cdrom_ioctl_mac.c</code></td><td><strong>New.</strong> macOS calls only: drive search, unmount, exclusive access, notifications and the function that sends one SCSI command.</td></tr>
+<tr><td><code>src/plat/cdrom_ioctl_scsi.c</code>, <code>src/include/86box/cdrom_ioctl_scsi.h</code></td><td><strong>New.</strong> <code>cdrom_ops_t</code>, worker thread, disc changes, time limits and audio buffer. It gets the SCSI command function and the clock as function pointers, so tests can replace them. It has no macOS calls.</td></tr>
+<tr><td><code>src/plat/cdrom_ioctl_toc.c</code>, <code>src/include/86box/cdrom_ioctl_toc.h</code></td><td><strong>New.</strong> Functions without macOS calls: table of contents, track search, Q data and identifier encoding. This makes unit tests possible on all platforms.</td></tr>
+<tr><td><code>src/plat/CMakeLists.txt</code></td><td>Use the new files for Darwin. Keep the stub for FreeBSD. Keep <code>floppy_ioctl_bsd.c</code> for both. Link IOKit, CoreFoundation and DiskArbitration on Darwin.</td></tr>
+<tr><td><code>src/include/86box/plat_cdrom_ioctl.h</code></td><td>Add the functions from section 6.2.</td></tr>
+<tr><td><code>src/include/86box/cdrom.h</code>, <code>src/cdrom/cdrom.c</code></td><td>Add the optional <code>activate</code> operation, and call it at the end of <code>cdrom_load()</code>.</td></tr>
+<tr><td><code>src/qt/qt_mediamenu.cpp</code></td><td>Add the drive list and the readable names.</td></tr>
+<tr><td><code>src/qt/qt_mediahistorymanager.cpp</code></td><td>Keep host drive entries in the history.</td></tr>
+<tr><td><code>src/include/86box/plat.h</code>, <code>src/qt/qt_platform.cpp</code>, <code>src/sdl/sdl_plat.c</code>, <code>src/qt/languages/86box.pot</code></td><td>Add the two messages.</td></tr>
+<tr><td><code>tests/cdrom/</code></td><td>Add <code>cdrom_ioctl_toc_test.cpp</code> and <code>cdrom_ioctl_scsi_test.cpp</code> and their CMake targets.</td></tr>
+</tbody></table></div>
+<p>No configuration migration is necessary. The stub never gave access to a disc on macOS, so no working configuration can break. The app has no sandbox entitlement, so <code>entitlements.plist</code> stays the same. A signed test app with these entitlements got exclusive access.</p>
+
+<h2 id="plan">8. Implementation plan</h2>
+<div class="scroll"><table>
+<thead><tr><th>Phase</th><th>Work</th><th>Complete when</th></tr></thead>
+<tbody>
+<tr><td>0. Proof</td><td>Complete, see section 5.1.</td><td>Completed on 2026-12-15.</td></tr>
+<tr><td>1. Data CD</td><td>Add the build change, the <code>activate</code> operation, drive search, exclusive access, the SCSI command function, table of contents and CD reads. Add unit tests with a simulated drive.</td><td>AC-2, AC-3 and AC-14 pass with a path in the configuration file.<br><strong>Status 2026-12-15:</strong> implemented. With Windows 98 and the mixed-mode CD, 718 of 718 files and the table of contents were correct, and the original SafeDisc game started. Not tested yet: a multi-session CD.</td></tr>
+<tr><td>2. Events</td><td>Add the worker thread, the two locks, disc changes, the eject button and the stop sequence.</td><td>AC-7 to AC-10, AC-15 and AC-17 pass.</td></tr>
+<tr><td>3. Audio and DVD</td><td>Add the audio buffer, the Q data fallback, DVD reads and DVD structures.</td><td>AC-4 to AC-6 pass.</td></tr>
+<tr><td>4. Interface</td><td>Add the menu entries, the names, the messages and the history change.</td><td>AC-1, AC-11 and AC-16 pass.</td></tr>
+<tr><td>5. Completion</td><td>Do the full test plan. For Intel, see D-2. Prepare the pull request.</td><td>All criteria pass.</td></tr>
+</tbody></table></div>
+<p>Use one pull request. The project does not accept incomplete components.</p>
+
+<h2 id="acceptance">9. Acceptance criteria</h2>
+<div class="scroll"><table>
+<thead><tr><th>ID</th><th>Criterion</th><th>Covers</th></tr></thead>
+<tbody>
+<tr><td>AC-1</td><td>With one drive connected and empty, the menu shows one entry with the vendor and product name. The user can select it. The saved path starts with <code>ioctl://optical/</code>, with <code>ioctl://</code> one time only.</td><td>FR-1, FR-2, FR-10</td></tr>
+<tr><td>AC-2</td><td>All files that the guest copies from a data CD have the same SHA-256 values as the files read by macOS before the drive was connected.</td><td>FR-3</td></tr>
+<tr><td>AC-3</td><td>With a drive that supports the full format, for a mixed-mode CD and a multi-session CD, the table of contents in the guest is the same as the one from <code>drutil toc</code>. Run <code>drutil</code> before the drive is connected.</td><td>FR-4</td></tr>
+<tr><td>AC-4</td><td>A guest CD player starts the correct track, shows the correct time, and can pause, continue and skip.</td><td>FR-5</td></tr>
+<tr><td>AC-5</td><td>Ten minutes of audio from an undamaged CD play without audible gaps.</td><td>NFR-3</td></tr>
+<tr><td>AC-6</td><td>On a single-layer DVD with more than 2.4&nbsp;GB of data and on a dual-layer DVD, the guest reports the correct size. A file near the end of each disc has the correct SHA-256 value.</td><td>FR-6</td></tr>
+<tr><td>AC-7</td><td>After a disc change, the guest shows the new disc without a restart. The log shows exactly one <code>cdrom_update_status()</code> call for each inserted disc. This does not apply to a replacement disc with an identical table of contents and capacity (see section 11).</td><td>FR-7</td></tr>
+<tr><td>AC-8</td><td>When the user pushes the eject button one time, the tray opens in 5 seconds or less, if no read is active. The drive stays selected in 86Box.</td><td>FR-8</td></tr>
+<tr><td>AC-9</td><td>If the USB drive is disconnected during a read, the guest gets an error and 86Box continues. After reconnection, the drive works again.</td><td>NFR-2</td></tr>
+<tr><td>AC-10</td><td>After a restart with an empty or disconnected drive, the drive is still selected. A disc that is inserted later becomes available.</td><td>FR-9</td></tr>
+<tr><td>AC-11</td><td>The history keeps the host drive entry after a restart and shows the readable name.</td><td>FR-9, FR-10</td></tr>
+<tr><td>AC-12</td><td>All tests above are done by a normal user with a signed app bundle. No administrator password is requested.</td><td>NFR-1</td></tr>
+<tr><td>AC-13</td><td>All platform builds in CI complete, with no new warnings and no failed tests.</td><td>NFR-4, NFR-5</td></tr>
+<tr><td>AC-14</td><td>A read of a known unreadable sector gives an error in 7 seconds or less if no other command is active at its start, and in 14 seconds or less in all conditions. The log shows the start, the wait and the end of each read. An original SafeDisc game starts from the host drive.</td><td>NFR-6</td></tr>
+<tr><td>AC-15</td><td>After the drive is disconnected in 86Box, after a normal stop and after a forced stop of 86Box, macOS mounts the disc again in 30 seconds or less.</td><td>FR-11</td></tr>
+<tr><td>AC-16</td><td>If another app has a file open on the disc and refuses the unmount, 86Box shows the message and the other app continues to work. After the app closes the file, the user can select the drive.</td><td>FR-12</td></tr>
+<tr><td>AC-17</td><td>To disconnect the drive in 86Box takes 7 seconds or less in each of these conditions: during a read of an unreadable sector, during audio playback, and immediately after the USB cable is connected again.</td><td>NFR-7</td></tr>
+</tbody></table></div>
+
+<h2 id="tests">10. Test plan</h2>
+<h3>Automated</h3>
+<p>The tests use GoogleTest and need no drive.</p>
+<p>Tests with a simulated drive (<code>cdrom_ioctl_scsi_test.cpp</code>):</p>
+<ul>
+<li>Start: no call to the core before <code>activate</code>. Disconnected and access-denied backends are not <code>NULL</code>.</li>
+<li>Stop: during a slow command, during single-sector reads after a failed block, while the audio thread waits, and during an unmount that does not complete. In the last test, the callback comes after the backend is deleted.</li>
+<li>Publishing: stop the worker between all steps while a different thread reads. No read returns new data with old disc data, and no read fails after the guest notification.</li>
+<li>Disc change: sense 6/28 received by a guest read, by a poll and by a buffer read. Each gives exactly one media change.</li>
+<li>Repeated reports: event 2 then 6/28, 6/28 then event 2, 2/3A many times, event 3 then 2/3A, and event 2 after the disc is published. Each sequence for one inserted disc gives one media change. Two discs give two.</li>
+<li>A disc change or an eject request during an active read or buffer fill. The data is discarded.</li>
+<li>The audio thread sets the status to "stopped" after a removal. The status becomes "empty" again at the next poll.</li>
+<li>Disc change while the disc data is read, and disc data that cannot be read.</li>
+<li>Audio: a 551&nbsp;ms command while the buffer has data must not delay the audio read. Also test start, skip, empty buffer and subchannel requests. A bad sector gives silence and the position continues. A start at a bad sector does not wait for 75 sectors.</li>
+<li>Time limits: a second attempt after sense 6/29, refused Q data, and a wait for a worker command. A late poll must not start before a waiting guest read.</li>
+<li>Short transfers: sectors, table of contents, size and disc type. Also test each of the four success conditions separately.</li>
+</ul>
+<p>Tests without a drive (<code>cdrom_ioctl_toc_test.cpp</code>):</p>
+<ul>
+<li>Table of contents: audio, data, mixed-mode, multi-session, empty, shortened, incorrect length, incorrect descriptor size, and format 0.</li>
+<li>Track search: first sector, track limits, tracks 98 and 99, before the first track and after the lead-out. Last block of a CD.</li>
+<li>Q data: expansion to 96 bytes, creation for CD and DVD, CRC, and the <code>0xFFFFFFFF</code> request.</li>
+<li>DVD: track data and last block for sizes below and above 256 minutes.</li>
+<li>Identifiers: spaces, special characters, no serial number, two equal drives, and unknown paths.</li>
+</ul>
+<h3>Manual</h3>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Area</th><th>Minimum set</th></tr></thead>
+<tbody>
+<tr><td>Computers</td><td>One Apple silicon Mac, and one Intel Mac as specified in D-2. One of them with the oldest macOS version that is available to the testers.</td></tr>
+<tr><td>Drives</td><td>Apple USB SuperDrive and one USB DVD drive of a different brand.</td></tr>
+<tr><td>Discs</td><td>Data CD, audio CD, mixed-mode CD, multi-session CD-R, single-layer DVD, dual-layer DVD, a scratched CD and an original SafeDisc game CD.</td></tr>
+<tr><td>Guests</td><td>MS-DOS with MSCDEX, Windows 98 and Windows XP, with ATAPI and SCSI drives.</td></tr>
+<tr><td>Stability</td><td>50 insert and eject cycles, and 50 connect and disconnect actions from the menu. Put the computer to sleep and wake it while the drive is connected. Run with AddressSanitizer and with ThreadSanitizer. Existing races in the core status can be reported. New races in the backend are not permitted.</td></tr>
+</tbody></table></div>
+<p>An attached disc image cannot replace these tests, because macOS is not expected to show it as a CD or DVD device.</p>
+
+<h2 id="risks">11. Risks</h2>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Risk</th><th>Impact</th><th>Control</th></tr></thead>
+<tbody>
+<tr><td>An official build with a Developer ID signature behaves differently from the ad hoc signed test app.</td><td>Low</td><td>The test app had the same runtime restrictions. Do AC-12 with a build from the project CI.</td></tr>
+<tr><td>A copy-protected game reads many unreadable sectors. At 2.4 seconds each, its start can still be slow.</td><td>Medium</td><td>AC-14 with an original game. The Linux backend and a real PC also need time for these sectors.</td></tr>
+<tr><td>A slow read blocks the emulator, the eject button or the shutdown.</td><td>Medium</td><td>The limits in section 6.7. No second attempt after a read error.</td></tr>
+<tr><td>Other drives or USB adapters behave differently, for example for the eject button or Q data.</td><td>Medium</td><td>Test with two drive brands. Use TEST UNIT READY if the event command is not supported.</td></tr>
+<tr><td>Users do not expect the disc to disappear from Finder, or another app to stop using it.</td><td>Low</td><td>Describe this in the 86Box documentation and the release notes.</td></tr>
+<tr><td>86Box stops unexpectedly and the drive stays locked.</td><td>Medium</td><td>macOS is expected to release the access. AC-15 verifies this.</td></tr>
+<tr><td><strong>Accepted limitation:</strong> a disc is replaced by a disc with an identical table of contents and capacity. If the drive reports only an event code and no sense 6/28 or 2/3A, 86Box can miss the change and keep data of the first disc.</td><td>Low</td><td>Workaround: eject the host drive in the 86Box menu and select it again. Describe this in the 86Box documentation.</td></tr>
+<tr><td>Few maintainers have a Mac with an optical drive.</td><td>Medium</td><td>Unit tests for all logic without macOS calls. Ask for testers early.</td></tr>
+</tbody></table></div>
+<p><strong>Rollback:</strong> change the Darwin line in <code>src/plat/CMakeLists.txt</code> back to the stub and remove the menu block. Saved configurations stay valid and show an empty drive.</p>
+
+<h2 id="alternatives">12. Rejected alternatives</h2>
+<div class="scroll"><table class="wrap">
+<thead><tr><th>Alternative</th><th>Reason for rejection</th></tr></thead>
+<tbody>
+<tr><td>Shared access through <code>/dev/rdiskN</code></td><td>macOS can continue to use the disc, and normal reads were correct. But each unreadable sector blocked for 34 to 49 seconds, and there is no sense data.</td></tr>
+<tr><td>Both methods, with an option for the user</td><td>This doubles the code and the tests. Most users cannot know which option they need.</td></tr>
+<tr><td>Save <code>/dev/diskN</code> in the configuration</td><td>The path does not exist for an empty drive and can later point to a different disk.</td></tr>
+<tr><td>Third-party library such as libcdio</td><td>This adds a dependency, and the disc events and eject handling are still necessary.</td></tr>
+<tr><td>Combine the Windows, Linux and macOS code now</td><td>This adds risk to two working backends. It can be a later change, based on <code>cdrom_ioctl_toc.c</code>.</td></tr>
+</tbody></table></div>
+
+<h2 id="decisions">13. Decisions</h2>
+<div class="scroll"><table>
+<thead><tr><th>ID</th><th>Question</th><th>Recommendation</th></tr></thead>
+<tbody>
+<tr><td>D-1</td><td>Must the menu update when a USB drive is connected while 86Box runs?</td><td>No, not in this change. Keep the same behavior as Windows and Linux. Macs mostly use external drives, so this is a good subsequent improvement.</td></tr>
+<tr><td>D-2</td><td>Is an Intel Mac test mandatory before the merge?</td><td>Yes, if a tester is available. If not, the Intel build in CI and the automated tests are sufficient, and the pull request must state that Intel was not tested with a drive. This rule has priority over section 10.</td></tr>
+<tr><td>D-3</td><td>Must the backend use shared access or exclusive access?</td><td><strong>Decided on 2026-12-15: exclusive access.</strong> Original game discs are a main reason to use this feature, and many have copy protection.</td></tr>
+</tbody></table></div>
+
+<h2 id="submission">14. Upstream submission</h2>
+<p>These points come from <code>CONTRIBUTING.md</code>:</p>
+<ul>
+<li>Tell the reviewers in the pull request if AI made parts of the code.</li>
+<li><strong>Do not include this document in the pull request.</strong> The project asks contributors to remove plans and other AI output before submission.</li>
+<li>Include a screenshot of the new menu entry.</li>
+<li>Include copyright headers and use the existing log method (<code>ENABLE_IOCTL_LOG</code>).</li>
+</ul>
+
+<h2 id="sources">15. Sources</h2>
+<ul>
+<li>86Box <code>master</code> at <code>5aa011006</code>. Line numbers in this document refer to this commit.</li>
+<li><a href="https://wikiredump.pages.dev/index.php%3Ftitle=IBM_PC:_SafeDisc_protection">Redump wiki: SafeDisc</a>: usual position of the intentional errors, approximately sectors 807 to 11920.</li>
+<li>macOS SDK headers: <code>SCSITaskLib.h</code>, <code>SCSITask.h</code>, <code>DiskArbitration.h</code>, <code>IOCDBlockStorageDevice.h</code>, <code>IOStorageDeviceCharacteristics.h</code>.</li>
+</ul>
+
+</main>
+</body>
+</html>
