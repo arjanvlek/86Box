@@ -526,7 +526,11 @@ connect_drive(ioctl_t *ioctl)
         ioctl->generation++;
     } else
         ioctl->state = (result == IOCTL_ABSENT) ? STATE_DISCONNECTED : STATE_DENIED;
+    const int denied = (ioctl->state == STATE_DENIED) && !ioctl->closing;
     pthread_mutex_unlock(&ioctl->mutex);
+
+    if (denied && (ioctl->drive.report != NULL))
+        ioctl->drive.report(ioctl->drive.priv, result);
 
     ioctl->no_events  = 0;
     ioctl->eject_time = 0;

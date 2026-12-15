@@ -64,6 +64,12 @@ typedef struct ioctl_transport_t {
      * is not 0. After a failure, no resources of the drive stay in use.
      */
     ioctl_connect_t (*connect)(void *priv, int (*cancelled)(void *arg), void *arg);
+    /*
+     * Optional: tell the user that the drive is not available. "result" is IOCTL_IN_USE or
+     * IOCTL_CONNECT_ERROR. This must not wait for the user, because the user interface can
+     * wait for this thread.
+     */
+    void (*report)(void *priv, ioctl_connect_t result);
     /* Release the drive. connect() can be called again after this. */
     void (*disconnect)(void *priv);
     /* Send one command that reads "len" bytes (0 = no data), and wait for its end.

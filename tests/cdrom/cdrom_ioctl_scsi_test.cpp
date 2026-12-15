@@ -68,6 +68,7 @@ public:
     bool                  has_events = true, eject_works = true;
     std::atomic<int>      ejects { 0 }, connects { 0 }, disconnects { 0 }, event_polls { 0 }, stops { 0 };
     ioctl_connect_t       connect_result = IOCTL_CONNECTED;
+    std::vector<ioctl_connect_t> reports;
     bool                  connect_hangs  = false;
     std::atomic<bool>     cancel_seen { false };
     void                (*callback)(void *, ioctl_host_event_t) = nullptr;
@@ -168,6 +169,11 @@ public:
             }
             std::lock_guard<std::mutex> l(d->m);
             return d->connect_result;
+        };
+        t.report = [](void *p, ioctl_connect_t result) {
+            auto                       *d = static_cast<SimDrive *>(p);
+            std::lock_guard<std::mutex> l(d->m);
+            d->reports.push_back(result);
         };
         t.disconnect = [](void *p) {
             EXPECT_EQ(static_cast<SimDrive *>(p)->active, 0);
@@ -574,6 +580,7 @@ TEST_F(IoctlScsiTest, UnavailableDriveStaysSelected)
     EXPECT_TRUE(empty());
     EXPECT_EQ(dev->cd_status, CD_STATUS_EMPTY);
     EXPECT_STREQ(dev->image_path, "ioctl://optical/usb:1:2:3:Test");
+    EXPECT_EQ(drive.reports, std::vector<ioctl_connect_t> { IOCTL_IN_USE });
     EXPECT_EQ(read(1), 0);
     EXPECT_TRUE(isZero());
     EXPECT_EQ(dev->ops->get_last_block(dev->local), 0u);
@@ -1309,6 +1316,33 @@ TEST_F(IoctlWorkerTest, DoesNotTakeADriveThatIsInUse)
     EXPECT_EQ(drive.connects, 2);
 }
 
+TEST_F(IoctlWorkerTest, ReportsEachFailedConnection)
+{
+    /* A drive that is not connected is normal. */
+    drive.connect_result = IOCTL_ABSENT;
+    load();
+    drive.with([&] { EXPECT_TRUE(drive.reports.empty()); });
+
+    drive.with([&] { drive.connect_result = IOCTL_CONNECT_ERROR; });
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    ASSERT_TRUE(eventually([&] {
+        bool reported = false;
+        drive.with([&] { reported = !drive.reports.empty(); });
+        return reported;
+    }));
+
+    /* There is no automatic retry, so there are no more reports. */
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    drive.with([&] { EXPECT_EQ(drive.reports, std::vector<ioctl_connect_t> { IOCTL_CONNECT_ERROR }); });
+
+    drive.with([&] { drive.connect_result = IOCTL_CONNECTED; });
+    drive.notify(IOCTL_DRIVE_GONE);
+    drive.notify(IOCTL_DRIVE_ARRIVED);
+    ASSERT_TRUE(eventually([&] { return ready(); }));
+    drive.with([&] { EXPECT_EQ(drive.reports.size(), 1u); });
+}
+
 TEST_F(IoctlWorkerTest, EmptyStatusIsRestored)
 {
     load();
@@ -1533,6 +1567,7 @@ TEST_F(IoctlWorkerTest, ClosesDuringAConnection)
     ASSERT_TRUE(eventually([&] { return drive.connects == 2; }));
     EXPECT_LT(seconds([&] { cdrom_exit(0); }), 1.0);
     EXPECT_TRUE(drive.cancel_seen);
+    EXPECT_TRUE(drive.reports.empty());
     EXPECT_EQ(drive.closed, 1);
     EXPECT_EQ(drive.disconnects, 0);
 }

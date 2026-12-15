@@ -33,6 +33,7 @@
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/cdrom.h>
+#include <86box/plat.h>
 #include <86box/plat_cdrom_ioctl.h>
 #include <86box/plat_unused.h>
 #include <86box/cdrom_ioctl_scsi.h>
@@ -235,7 +236,7 @@ ioctl_get_host_drives(ioctl_host_drive_t *list, const int max)
 
     for (int i = 0; i < num; i++) {
         if ((ret < max) && ioctl_id_encode(&drives[i].id, list[ret].path, sizeof(list[ret].path))) {
-            snprintf(list[ret].name, sizeof(list[ret].name), "%s", drives[i].id.name);
+            ioctl_get_drive_name(list[ret].path, list[ret].name, sizeof(list[ret].name));
             ret++;
         }
         IOObjectRelease(drives[i].service);
@@ -249,10 +250,12 @@ ioctl_get_drive_name(const char *path, char *name, const size_t len)
 {
     ioctl_drive_id_t id;
 
-    if (ioctl_id_decode(path, &id) && (id.name[0] != '\0'))
-        snprintf(name, len, "%s", id.name);
-    else
+    if (!ioctl_id_decode(path, &id) || (id.name[0] == '\0'))
         snprintf(name, len, "CD/DVD");
+    else if (id.instance > 1)
+        snprintf(name, len, "%s #%i", id.name, id.instance);
+    else
+        snprintf(name, len, "%s", id.name);
 }
 
 /*
@@ -350,24 +353,25 @@ find_media(const io_service_t drive)
 }
 
 /*
- * Unmount all volumes of the disc. Return 0 if this is not possible. On success, *ret
- * is NULL if there was nothing to unmount. Otherwise the caller releases it. The wait
- * stops when cancelled(arg) is not 0, and the callback then does the cleanup.
+ * Unmount all volumes of the disc. Return IOCTL_CONNECTED on success, and IOCTL_IN_USE if
+ * an application refuses. On success, *ret is NULL if there was nothing to unmount.
+ * Otherwise the caller releases it. The wait stops when cancelled(arg) is not 0, and the
+ * callback then does the cleanup.
  */
-static int
+static ioctl_connect_t
 unmount_disc(const io_service_t drive, unmount_t **ret, int (*cancelled)(void *arg), void *arg)
 {
     const io_service_t media = find_media(drive);
 
     *ret = NULL;
     if (media == 0)
-        return 1;
+        return IOCTL_CONNECTED;
 
     unmount_t *um = (unmount_t *) calloc(1, sizeof(unmount_t));
 
     if (um == NULL) {
         IOObjectRelease(media);
-        return 0;
+        return IOCTL_CONNECT_ERROR;
     }
 
     atomic_init(&um->refs, 1);
@@ -381,7 +385,7 @@ unmount_disc(const io_service_t drive, unmount_t **ret, int (*cancelled)(void *a
 
     if ((um->queue == NULL) || (um->done == NULL) || (um->disk == NULL)) {
         unmount_release(um);
-        return 0;
+        return IOCTL_CONNECT_ERROR;
     }
 
     DASessionSetDispatchQueue(um->session, um->queue);
@@ -397,12 +401,12 @@ unmount_disc(const io_service_t drive, unmount_t **ret, int (*cancelled)(void *a
     if (!done && (atomic_exchange(&um->state, UNMOUNT_ABANDONED) == UNMOUNT_WAITING)) {
         pclog("CD-ROM: no result from the unmount of the disc\n");
         unmount_release(um);
-        return 0;
+        return IOCTL_CONNECT_ERROR;
     }
 
     if (um->result == kDAReturnSuccess) {
         *ret = um;
-        return 1;
+        return IOCTL_CONNECTED;
     }
 
     const DAReturn result = um->result;
@@ -413,10 +417,10 @@ unmount_disc(const io_service_t drive, unmount_t **ret, int (*cancelled)(void *a
 
     unmount_release(um);
     if (result == kDAReturnNotMounted)
-        return 1;
+        return IOCTL_CONNECTED;
 
     pclog("CD-ROM: the disc is in use, unmount error %08X\n", (unsigned) result);
-    return 0;
+    return IOCTL_IN_USE;
 }
 
 /* SCSI commands */
@@ -455,6 +459,44 @@ mac_command(void *priv, const uint8_t *cdb, const int cdb_len, uint8_t *data, co
     res->status    = (uint8_t) status;
     res->received  = (received > len) ? len : (uint32_t) received;
     memcpy(res->sense, &sense, sizeof(res->sense));
+}
+
+/* Only one message at a time. The log has all failures. */
+static atomic_int message_active;
+
+static void
+show_message(UNUSED(CFRunLoopTimerRef timer), void *info)
+{
+    const int in_use = ((ioctl_connect_t) (intptr_t) info == IOCTL_IN_USE);
+
+    warning("%s", plat_get_string(in_use ? STRING_CDROM_HOST_IN_USE : STRING_CDROM_HOST_ERROR));
+    atomic_store(&message_active, 0);
+}
+
+/*
+ * Only the main thread can show a message, and it can wait for the caller at this moment,
+ * for example to stop the worker. Thus let the main thread do it later. This uses a timer
+ * and not the main dispatch queue, because the open message would block that queue.
+ */
+static void
+mac_report(UNUSED(void *priv), const ioctl_connect_t result)
+{
+    CFRunLoopTimerContext context = { .info = (void *) (intptr_t) result };
+
+    if (atomic_exchange(&message_active, 1) != 0)
+        return;
+
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 0.0, 0, 0,
+                                                   show_message, &context);
+
+    if (timer == NULL) {
+        atomic_store(&message_active, 0);
+        return;
+    }
+
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    CFRelease(timer);
 }
 
 static uint64_t
@@ -541,8 +583,12 @@ mac_connect(void *priv, int (*cancelled)(void *arg), void *arg)
     if (result != kIOReturnSuccess)
         mac_disconnect(drive);
 
-    if (((result == kIOReturnBusy) || (result == kIOReturnExclusiveAccess)) && !cancelled(arg) &&
-        unmount_disc(service, &um, cancelled, arg)) {
+    if (((result == kIOReturnBusy) || (result == kIOReturnExclusiveAccess)) && !cancelled(arg))
+        ret = unmount_disc(service, &um, cancelled, arg);
+
+    /* Unmounted, so a drive that is still busy is in use by an application. */
+    if (ret == IOCTL_CONNECTED) {
+        ret    = IOCTL_IN_USE;
         result = cancelled(arg) ? kIOReturnAborted : take_drive(service, drive);
 
         if (result != kIOReturnSuccess) {
@@ -691,6 +737,7 @@ ioctl_open(cdrom_t *dev, const char *drv)
     const ioctl_transport_t transport = {
         .priv       = drive,
         .connect    = mac_connect,
+        .report     = mac_report,
         .disconnect = mac_disconnect,
         .command    = mac_command,
         .now        = mac_now,
