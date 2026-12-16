@@ -117,6 +117,11 @@ TEST(IoctlTocTest, ReadsMultiSessionDisc)
     EXPECT_EQ(ti.m, 12);
     EXPECT_EQ(ti.s, 32);
     EXPECT_EQ(ti.attr, 0x14);
+
+    /* Some emulated controllers get the end of the disc from the lead-out: the last one. */
+    ASSERT_EQ(ioctl_toc_get_track_info(&toc, 0xa2, 0, &ti), 1);
+    EXPECT_EQ(ti.number, 0xa2);
+    EXPECT_EQ((uint32_t) (((ti.m * 60) + ti.s) * 75) + ti.f - 150 - 1, ioctl_toc_get_last_block(&toc));
 }
 
 TEST(IoctlTocTest, FindsTrackLimits)

@@ -745,6 +745,13 @@ TEST_F(IoctlScsiTest, DvdPositionNeedsNoCommand)
     EXPECT_EQ(buf[2352 + 1], 0x40);
 }
 
+/* The core takes the sense data from the low 24 bits of a negative value. */
+static int
+dvdError(uint32_t sense)
+{
+    return (int) (0x80000000u | sense);
+}
+
 TEST_F(IoctlScsiTest, ReadsDvdStructure)
 {
     uint8_t  out[2052];
@@ -775,14 +782,14 @@ TEST_F(IoctlScsiTest, ReadsDvdStructure)
 
     /* The guest gets the error of the drive. */
     drive.structure_answer = fault(0x052400);
-    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 2, out, &info), -0x052400);
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 2, out, &info), dvdError(0x052400));
 
     /* No answer: never 0, because the core then makes its own structure. */
     drive.structure_answer.sent = 0;
-    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), -0x031100);
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), dvdError(0x031100));
 
     drive.structure_answer = fault(0x023a00);
-    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), -0x023a00);
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), dvdError(0x023a00));
     EXPECT_TRUE(empty());
 }
 
@@ -792,7 +799,7 @@ TEST_F(IoctlScsiTest, NoDvdStructureForCd)
     uint32_t info;
 
     load();
-    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), -0x053000);
+    EXPECT_EQ(dev->ops->read_dvd_structure(dev->local, 0, 0, out, &info), dvdError(0x053000));
     EXPECT_TRUE(drive.structure_cdb.empty());
 }
 
@@ -962,8 +969,10 @@ TEST_F(IoctlScsiTest, CloseWaitsForAnActiveRead)
     EXPECT_EQ(drive.active, 0);
     EXPECT_EQ(drive.closed, 1);
     audio.join();
-    EXPECT_EQ(result, 1);
+    /* The audio code must stop, because it does not check if the backend still exists. */
+    EXPECT_EQ(result, 0);
 }
+
 /* Blocks a command until the test continues it. */
 class Gate {
 public:

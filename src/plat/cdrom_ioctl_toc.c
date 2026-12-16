@@ -192,7 +192,12 @@ ioctl_toc_get_track_info(const ioctl_toc_t *toc, const uint32_t track, const int
     const raw_track_info_t *t   = NULL;
     const raw_track_info_t *pos = NULL;
 
-    if ((track >= 1) && (track <= 99))
+    /* Some emulated controllers get the end of the disc from the lead-out. */
+    if (track == 0xa2) {
+        for (int i = 0; i < toc->num; i++)
+            if ((toc->rti[i].point == 0xa2) && ((t == NULL) || (entry_lba(&toc->rti[i]) > entry_lba(t))))
+                t = &toc->rti[i];
+    } else if ((track >= 1) && (track <= 99))
         for (int i = 0; i < toc->num; i++)
             if (is_track(&toc->rti[i]) && (toc->rti[i].point == track)) {
                 t = &toc->rti[i];
@@ -203,7 +208,7 @@ ioctl_toc_get_track_info(const ioctl_toc_t *toc, const uint32_t track, const int
         return 0;
 
     pos = t;
-    if (end) {
+    if (end && (track != 0xa2)) {
         int next = (track < 99) ? find_point(toc, t->session, (uint8_t) (track + 1)) : -1;
 
         if (next == -1)

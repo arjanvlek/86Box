@@ -840,7 +840,7 @@ begin_read(ioctl_t *ioctl, guest_read_t *read)
     read->generation = ioctl->generation;
 
     if (!in_time)
-        ret = -1;
+        ret = ioctl->closing ? 0 : -1;
     else if ((ioctl->state == STATE_READY) && !ioctl->closing) {
         if (!lock_for_read(ioctl, &deadline))
             ret = ioctl->closing ? 0 : -1;
@@ -901,8 +901,11 @@ end_read(ioctl_t *ioctl, const guest_read_t *read, const cmd_status_t status, co
 
     pthread_mutex_lock(&ioctl->mutex);
     note_report(ioctl, status);
-    /* The disc can change during the command. */
-    if (read->generation == ioctl->generation) {
+    /*
+     * The disc can change during the command. And after a 1 or -1, the audio code of the core
+     * reads the next sector, but after ioctl_close() there is nothing left to read from.
+     */
+    if ((read->generation == ioctl->generation) && !ioctl->closing) {
         ret = (status == CMD_OK) ? 1 : -1;
         if (read->no_q)
             ioctl->no_q = 1;
@@ -1112,9 +1115,16 @@ ioctl_get_last_block(const void *local)
     return ret;
 }
 
+/* The core takes the sense data from the low 24 bits of a negative value. */
+static int
+dvd_structure_error(const uint8_t key, const uint8_t asc, const uint8_t ascq)
+{
+    return (int) (0x80000000u | ((uint32_t) key << 16) | ((uint32_t) asc << 8) | ascq);
+}
+
 /*
- * Return the length field of the structure, or the negative sense data. The core writes
- * the length in the answer to the guest.
+ * Return the length field of the structure, or a negative value with the sense data. The
+ * core writes the length in the answer to the guest.
  */
 static int
 ioctl_read_dvd_structure(const void *local, const uint8_t layer, const uint8_t format,
@@ -1131,7 +1141,7 @@ ioctl_read_dvd_structure(const void *local, const uint8_t layer, const uint8_t f
 
     if ((ret > 0) && (read.media == IOCTL_MEDIA_CD)) {
         (void) end_read(ioctl, &read, CMD_OK, 0);
-        return -((SENSE_ILLEGAL_REQUEST << 16) | (ASC_INCOMPATIBLE_FORMAT << 8));
+        return dvd_structure_error(SENSE_ILLEGAL_REQUEST, ASC_INCOMPATIBLE_FORMAT, 0);
     }
 
     if (ret > 0) {
@@ -1149,14 +1159,14 @@ ioctl_read_dvd_structure(const void *local, const uint8_t layer, const uint8_t f
             return (int) size - 2;
         }
     } else if (ret == 0)
-        return -((SENSE_NOT_READY << 16) | (ASC_MEDIUM_NOT_PRESENT << 8));
+        return dvd_structure_error(SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, 0);
     else if (res.sent && res.completed && (res.status != 0) && ((res.sense[2] & 0x0f) != 0)) {
         if (info != NULL)
             memcpy(info, &res.sense[3], 4);
-        return -(((res.sense[2] & 0x0f) << 16) | (res.sense[12] << 8) | res.sense[13]);
+        return dvd_structure_error(res.sense[2] & 0x0f, res.sense[12], res.sense[13]);
     }
 
-    return -((SENSE_MEDIUM_ERROR << 16) | (ASC_UNRECOVERED_READ_ERROR << 8));
+    return dvd_structure_error(SENSE_MEDIUM_ERROR, ASC_UNRECOVERED_READ_ERROR, 0);
 }
 
 static int
@@ -1248,8 +1258,6 @@ ioctl_close(void *local)
     if (ioctl->worker_active) {
         ioctl->drive.stop(ioctl->drive.priv);
         pthread_join(ioctl->worker, NULL);
-        /* cdrom_unload() did this before, but the worker can have published a disc since. */
-        cdrom_set_empty(ioctl->dev);
     }
 
     /* The CD audio thread can still be in a read. */
@@ -1261,6 +1269,12 @@ ioctl_close(void *local)
     if (ioctl->connected)
         ioctl->drive.disconnect(ioctl->drive.priv);
     ioctl->drive.close(ioctl->drive.priv);
+
+    /*
+     * cdrom_unload() did this before, but the worker can have published a disc since, and the
+     * audio code sets a different status after its last read.
+     */
+    cdrom_set_empty(ioctl->dev);
 
     pthread_cond_destroy(&ioctl->cond);
     pthread_mutex_destroy(&ioctl->mutex);
